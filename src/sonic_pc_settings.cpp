@@ -90,7 +90,9 @@ void sonic_pc_load(const std::string& path) {
         bounded("frame_rate",2,g_sonic_pc.frame_rate);
         bounded("dual_monitors",1,g_sonic_pc.dual_monitors);
         bounded("dual_monitors_inverted",1,g_sonic_pc.dual_monitors_inverted);
+        bounded("performance_governor",1,g_sonic_pc.performance_governor);
         bounded("trick_button_jumps",1,g_sonic_pc.trick_button_jumps);
+        bounded("continuous_camera",1,g_sonic_pc.continuous_camera);
         bounded("battle_role",2,g_sonic_pc.battle_role);
         auto address = [&](const char* key) {
             auto value = t[key].value_or(std::string{});
@@ -127,7 +129,9 @@ bool sonic_pc_save(const std::string& path) {
                 << "\nframe_rate = " << g_sonic_pc.frame_rate
                 << "\ndual_monitors = " << g_sonic_pc.dual_monitors
                 << "\ndual_monitors_inverted = " << g_sonic_pc.dual_monitors_inverted
+                << "\nperformance_governor = " << g_sonic_pc.performance_governor
                 << "\ntrick_button_jumps = " << g_sonic_pc.trick_button_jumps
+          << "\ncontinuous_camera = " << g_sonic_pc.continuous_camera
                 << "\nbattle_role = " << g_sonic_pc.battle_role
                 << "\nbattle_local_ip = \"" << g_sonic_pc.battle_local_ip << '"'
                 << "\nbattle_peer_ip = \"" << g_sonic_pc.battle_peer_ip << "\"\n";

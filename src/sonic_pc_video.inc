@@ -3,15 +3,36 @@ enum class SonicScene {
     Other,
     Gameplay,
     BossBattle,
+    BossVictory,
     StageIntro,
     StageReady,
     BossEntry,
     BossTransition,
     Results,
     Selection,
+    ZoneMap,
+    ZoneDialog,
+    ZonePause,
+    ZoneActSelect,
+    MainMenu,
+    Options,
+    CharacterSelect,
+    PublisherSplash,
+    OpeningAnimation,
+    TitleScreen,
+    SpecialStageIntro,
+    SpecialStagePlay,
+    SpecialStageEmeralds,
 };
 
-SonicScene sonic_current_scene() {
+uint32_t sonic_arm9_word(uint32_t address) {
+    std::array<uint8_t, 4> bytes{};
+    bus_debug_copy(9, address, bytes.data(), bytes.size());
+    return uint32_t{bytes[0]} | (uint32_t{bytes[1]} << 8) |
+        (uint32_t{bytes[2]} << 16) | (uint32_t{bytes[3]} << 24);
+}
+
+SonicScene sonic_current_scene(uint32_t* scene_work = nullptr) {
     // The supported USA revision uses a 256-entry ARM9 task pool.
     // Match both callbacks for tasks in shared overlays. Character select
     // keeps one destructor while swapping its update during menu transitions.
@@ -24,13 +45,21 @@ SonicScene sonic_current_scene() {
         // This overlay task owns the model archive for the boss ascent/descent movie.
         {0x022e04bcu, 0x022e04bcu, 0x022e0588u, SonicScene::BossTransition},
         {0x02047ecdu, 0x02047ecdu, 0x02047d2du, SonicScene::Results},
-        {0x02358525u, 0x02359625u, 0x02359d15u, SonicScene::Selection}, // character select
-        {0x022d8c45u, 0x022d8c45u, 0x022d8c31u, SonicScene::Selection}, // main menu and Battle Play
-        {0x022e83bdu, 0x022e83bdu, 0x022e8379u, SonicScene::Selection}, // zone map
-        {0x022e129du, 0x022e129du, 0x022e0ee1u, SonicScene::Selection}, // act select
+        {0x02358525u, 0x02359625u, 0x02359d15u, SonicScene::CharacterSelect}, // character select
+        {0x022d8c45u, 0x022d8c45u, 0x022d8c31u, SonicScene::MainMenu}, // main menu and Battle Play
+        {0x022ce29du, 0x022ce29du, 0x022ce219u, SonicScene::Options},
+        {0x022e83bdu, 0x022e83bdu, 0x022e8379u, SonicScene::ZoneMap}, // zone map
+        {0x022e0f09u, 0x022e129du, 0x022e0ee1u, SonicScene::ZoneActSelect},
+        {0x022e8d61u, 0x022e901du, 0x022e8d5du, SonicScene::ZonePause},
         {0x022eb5d1u, 0x022eb5d1u, 0x022ebe99u, SonicScene::Selection}, // Time Attack select
+        {0x022cf5d5u, 0x022cf689u, 0x022cf899u, SonicScene::PublisherSplash},
+        {0x022d5c31u, 0x022d6379u, 0x022d682du, SonicScene::OpeningAnimation},
+        {0x022d4af9u, 0x022d4c29u, 0x022d4d69u, SonicScene::TitleScreen},
     };
     constexpr unsigned task_stride = 0x1c;
+    const uint8_t act = bus_debug_read8(9, 0x022c457du);
+    const bool boss_timer_stopped = act == 2 &&
+        !(bus_debug_read8(9, 0x022c4578u) & 1u);
     std::array<uint8_t, 256 * task_stride> tasks;
     bus_debug_copy(9, 0x022b49a8u, tasks.data(), tasks.size());
     const auto read_task_word = [&](unsigned offset) {
@@ -41,19 +70,51 @@ SonicScene sonic_current_scene() {
     };
     bool player = false;
     bool stage_intro = false;
+    bool boss_epilogue = false;
+    bool zone_dialog = false;
+    SonicScene special_scene = SonicScene::Other;
     SonicScene overlay_scene = SonicScene::Other;
     for (unsigned task = 0; task < tasks.size(); task += task_stride) {
         const uint32_t update = read_task_word(task + 0x08);
+        // The Special Stage stores its work in shared pointers. The finish
+        // callback remains live while the successful result fades out.
+        const bool active = !(read_task_word(task + 0x14) & 1u);
+        if ((update == 0x0230b658u || update == 0x0230bbd8u || update == 0x0230bc70u) &&
+            active && read_task_word(task + 0x0c) == 0 &&
+            read_task_word(task + 0x18) == 0x5000u) {
+            if (update == 0x0230b658u) {
+                special_scene = SonicScene::SpecialStageIntro;
+                if (scene_work) *scene_work = sonic_arm9_word(0x0231f5c0u);
+            } else {
+                const uint32_t result = sonic_arm9_word(0x0231f5bcu);
+                const bool result_live = result >= 0x02000000u &&
+                    result <= 0x023ff428u && !(result & 3u);
+                // The success cutscene initializes this counter after
+                // the emerald pose. Failed attempts leave it at -1.
+                const uint32_t wheel_frame = result_live
+                    ? sonic_arm9_word(result + 0xbd4u) : ~0u;
+                special_scene = wheel_frame <= 0x302u ? SonicScene::SpecialStageEmeralds
+                                                      : SonicScene::SpecialStagePlay;
+            }
+            continue;
+        }
         const bool stage_object = (update & ~1u) == 0x0206c3d0u;
         const bool intro_controller = update == 0x0205ec5cu;
+        const bool victory_cutscene = boss_timer_stopped && update == 0x020486b9u;
+        const bool map_dialog_task = update == 0x022e3151u &&
+            read_task_word(task + 0x0c) == 0u;
         const auto* match = std::find_if(std::begin(scene_tasks), std::end(scene_tasks),
             [update](const auto& entry) {
                 return entry.first_update <= update && update <= entry.last_update;
             });
-        if (!stage_object && !intro_controller && match == std::end(scene_tasks)) continue;
+        if (!stage_object && !intro_controller && !victory_cutscene && !map_dialog_task &&
+            match == std::end(scene_tasks)) continue;
         const uint32_t data = read_task_word(task + 0x10);
         if (data < 0x02000000u || data >= 0x02400000u || (data & 3u)) continue;
-        if (stage_object) {
+        if (map_dialog_task) {
+            // The map's zone information task uses state 7 while its dialog is drawn.
+            zone_dialog |= bus_debug_read8(9, data) == 7u;
+        } else if (stage_object) {
             player = true;
         } else if (intro_controller) {
             // The stage intro sets this flag in the same routine that
@@ -61,22 +122,177 @@ SonicScene sonic_current_scene() {
             if (data <= 0x023ffb74u && read_task_word(task + 0x0c) == 0x0205eb68u &&
                 !(bus_debug_read8(9, data + 0x48bu) & 0x20u))
                 stage_intro = true;
+        } else if (victory_cutscene) {
+            boss_epilogue |= read_task_word(task + 0x0c) == 0x02048731u;
         } else if (read_task_word(task + 0x0c) == match->destroy) {
-            if (match->scene == SonicScene::BossTransition) return match->scene;
+            if (match->scene == SonicScene::BossTransition) {
+                if (scene_work) *scene_work = data;
+                return match->scene;
+            }
+            if (active && (match->scene == SonicScene::ZoneActSelect ||
+                match->scene == SonicScene::ZonePause || match->scene == SonicScene::Options))
+                return match->scene;
+            if (match->scene == SonicScene::Options) continue;
             if (overlay_scene == SonicScene::Other) overlay_scene = match->scene;
         }
     }
+    if (overlay_scene == SonicScene::ZoneMap && zone_dialog) return SonicScene::ZoneDialog;
     if (overlay_scene != SonicScene::Other) return overlay_scene;
+    if (special_scene != SonicScene::Other) return special_scene;
+    if (boss_epilogue) return SonicScene::BossVictory;
     if (!stage_intro && !player) return SonicScene::Other;
     // Regular zones use acts 0 and 1 for the "On Your Mark" intro.
-    const uint8_t act = bus_debug_read8(9, 0x022c457du);
     if (stage_intro) {
         if (act == 2) return SonicScene::BossEntry;
         if (act < 2 && bus_debug_read8(9, 0x022c457cu) < 7) return SonicScene::StageReady;
         return SonicScene::StageIntro;
     }
-    return act == 2 ? SonicScene::BossBattle : SonicScene::Gameplay;
+    if (act != 2) return SonicScene::Gameplay;
+    // The defeat sequence stops the stage timer before the results task starts.
+    return boss_timer_stopped ? SonicScene::BossVictory : SonicScene::BossBattle;
 }
+
+// In the USA stage overlay, the same camera task tracks both LCDs and
+// chooses between linked and independent views. In independent mode the
+// game's own tile streamer, geometry and HUD use engine A's current camera.
+class SonicContinuousCamera {
+    static constexpr uint32_t camera = 0x0236aad8u;
+    static constexpr uint32_t secondary = camera + 0x64u;
+    static constexpr uint32_t task_slot = 0x0236aab4u;
+    static constexpr uint32_t flags = camera + 0xc8u;
+    static constexpr uint32_t previous_flags = flags + 4u;
+    static constexpr uint32_t lcd_power = 0x04000304u;
+    static constexpr uint32_t linked = 1u;
+    static constexpr uint32_t pending_switch = 0x200u;
+    static constexpr uint32_t target_byte = 0xffu << 16;
+    // Linked, inverted, independent, pending switch and pending LCD.
+    static constexpr uint32_t mode_bits = 0x607u;
+    static constexpr uint32_t independent = 4u;
+    uint32_t task_ = 0;
+    uint32_t work_ = 0;
+    uint32_t saved_mode_ = 0;
+    uint32_t secondary_target_ = 0;
+    uint32_t secondary_anchor_x_ = 0;
+    uint32_t secondary_anchor_y_ = 0;
+    uint32_t saved_separation_x_ = 0;
+    uint32_t saved_separation_y_ = 0;
+    uint16_t saved_lcd_ = 0;
+
+    static bool valid_task(uint32_t task, uint32_t update, uint32_t destroy) {
+        constexpr uint32_t pool = 0x022b49a8u;
+        return task >= pool && task < pool + 256u * 0x1cu &&
+            (task - pool) % 0x1cu == 0 &&
+            sonic_arm9_word(task + 8u) == update &&
+            sonic_arm9_word(task + 12u) == destroy &&
+            !(sonic_arm9_word(task + 20u) & 1u);
+    }
+
+    static void write(uint32_t address, uint32_t value) {
+        if (sonic_arm9_word(address) != value)
+            bus_device_write32(9, address, value);
+    }
+
+    static void refresh_object_loader(bool continuous) {
+        constexpr uint32_t event_task_slot = 0x0236aa90u;
+        constexpr uint32_t linked_update = 0x0233545cu;
+        constexpr uint32_t independent_update = 0x023353dcu;
+        constexpr uint32_t initial_scan = 0x023354acu;
+        const uint32_t task = sonic_arm9_word(event_task_slot);
+        if (!valid_task(task, 0x02335554u, 0x023355acu)) return;
+        const uint32_t work = sonic_arm9_word(task + 16u);
+        if (work < 0x02000000u || work >= 0x02400000u || (work & 3u)) return;
+        // The object task picks its scan bounds once. Its initializer fills the
+        // new view and margins, then installs the matching incremental update.
+        if (sonic_arm9_word(work) == (continuous ? linked_update : independent_update))
+            write(work, initial_scan);
+    }
+
+    static void route(uint16_t top_bit) {
+        const uint16_t power = nds_powercontrol9();
+        const uint16_t next = (power & 0x7fffu) | top_bit;
+        if (next != power) bus_device_write16(9, lcd_power, next);
+    }
+
+public:
+    bool active() const { return task_ != 0; }
+
+    void restore() {
+        if (!active()) return;
+        if (sonic_arm9_word(task_slot) == task_ &&
+            valid_task(task_, 0x02339dd4u, 0x02339eecu) &&
+            sonic_arm9_word(task_ + 16u) == work_) {
+            write(flags, (sonic_arm9_word(flags) & ~mode_bits) | saved_mode_);
+            write(previous_flags, (sonic_arm9_word(previous_flags) & ~mode_bits) | saved_mode_);
+            write(camera + 0xd4u, saved_separation_x_);
+            write(camera + 0xd8u, saved_separation_y_);
+            write(secondary + 0x38u,
+                  (sonic_arm9_word(secondary + 0x38u) & ~target_byte) | secondary_target_);
+            write(secondary + 0x3cu, secondary_anchor_x_);
+            write(secondary + 0x40u, secondary_anchor_y_);
+            // Put the partner camera back alongside the current main view.
+            write(secondary + 4u, sonic_arm9_word(camera + 4u) + saved_separation_x_);
+            write(secondary + 8u, sonic_arm9_word(camera + 8u) + saved_separation_y_);
+            write(secondary + 12u, sonic_arm9_word(camera + 12u) + saved_separation_x_);
+            write(secondary + 16u, sonic_arm9_word(camera + 16u) + saved_separation_y_);
+            route(saved_lcd_);
+            refresh_object_loader(false);
+        }
+        task_ = 0;
+    }
+
+    void update(bool enabled) {
+        if (!enabled) {
+            restore();
+            return;
+        }
+        const uint32_t task = sonic_arm9_word(task_slot);
+        if (!valid_task(task, 0x02339dd4u, 0x02339eecu)) {
+            task_ = 0;
+            return;
+        }
+        const uint32_t work = sonic_arm9_word(task + 16u);
+        if (task_ != task || work_ != work) task_ = 0;
+        const uint32_t stage = sonic_arm9_word(0x022c4578u);
+        const bool normal_act = (stage & 0x71u) == 1u &&
+            bus_debug_read8(9, 0x022c457cu) < 7 &&
+            bus_debug_read8(9, 0x022c457du) < 2;
+        if (!normal_act) {
+            restore();
+            return;
+        }
+        const uint32_t live_flags = sonic_arm9_word(flags);
+        if (!active()) {
+            const uint32_t player = sonic_arm9_word(0x0236ac60u);
+            if ((live_flags & (linked | pending_switch)) != linked ||
+                player < 0x02000000u || player >= 0x02400000u || (player & 3u) ||
+                bus_debug_read8(9, camera + 0x3au) != 0)
+                return;
+            task_ = task;
+            work_ = work;
+            saved_mode_ = live_flags & mode_bits;
+            secondary_target_ = sonic_arm9_word(secondary + 0x38u) & target_byte;
+            secondary_anchor_x_ = sonic_arm9_word(secondary + 0x3cu);
+            secondary_anchor_y_ = sonic_arm9_word(secondary + 0x40u);
+            saved_separation_x_ = sonic_arm9_word(camera + 0xd4u);
+            saved_separation_y_ = sonic_arm9_word(camera + 0xd8u);
+            saved_lcd_ = nds_powercontrol9() & 0x8000u;
+            write(secondary + 4u, sonic_arm9_word(camera + 4u));
+            write(secondary + 8u, sonic_arm9_word(camera + 8u));
+            write(secondary + 12u, sonic_arm9_word(camera + 12u));
+            write(secondary + 16u, sonic_arm9_word(camera + 16u));
+            std::fprintf(stderr, "[sonic-pc] Continuous camera active\n");
+        }
+        write(flags, (live_flags & ~mode_bits) | independent);
+        write(camera + 0xd4u, 0u);
+        write(camera + 0xd8u, 0u);
+        // Both views use player 0, as in the game's independent configuration.
+        write(secondary + 0x38u, sonic_arm9_word(secondary + 0x38u) & ~target_byte);
+        write(secondary + 0x3cu, sonic_arm9_word(camera + 0x3cu));
+        write(secondary + 0x40u, sonic_arm9_word(camera + 0x40u));
+        route(0x8000u);
+        refresh_object_loader(true);
+    }
+};
 
 struct SonicFrameView {
     int focus;
@@ -84,28 +300,202 @@ struct SonicFrameView {
     bool stack_screens;
     bool horizontal_screens;
     bool boss_hud;
+    bool pan_gameplay;
+    bool boss_panel;
+    int panel_lcd = -1;
+    bool rings_panel = false;
+    bool map_stats = false;
+    bool menu_art = false;
+    bool character_art = false;
+    bool title_prompt = false;
+    bool opening_art = false;
+    bool stage_ready_art = false;
+    bool special_intro_art = false;
+    bool special_stage_play = false;
+    bool native_options = false;
+
+    uint8_t foreground_layers() const {
+        // OBJ plus BG1 for the Special Stage's scrolling instructions.
+        return special_intro_art ? 0x12u : menu_art ? 0x10u : 0u;
+    }
 
     unsigned visible_lcds() const {
         return focus < 0 || boss_hud ? 3u : 1u << focus;
     }
 };
 
-SonicFrameView sonic_frame_view(bool separate, bool fit, bool menu_open, int main_lcd) {
-    const SonicScene scene = sonic_current_scene();
+struct SonicLcdPrediction {
+    int expected_lcd = -1;
+    int tried_from = -1;
+};
+SonicLcdPrediction g_sonic_lcd_prediction;
+
+void sonic_reset_lcd_prediction() {
+    g_sonic_lcd_prediction = {};
+}
+
+void sonic_predict_lcd(SonicFrameView& view, int published_lcd) {
+    auto& prediction = g_sonic_lcd_prediction;
+    if (prediction.expected_lcd >= 0) {
+        if (published_lcd == prediction.expected_lcd) {
+            std::fprintf(stderr, "[sonic-pc] Predicted LCD %d confirmed by next frame\n",
+                         published_lcd);
+        } else {
+            std::fprintf(stderr, "[sonic-pc] Prediction did not confirm; restored LCD %d\n",
+                         published_lcd);
+        }
+        prediction.expected_lcd = -1;
+    }
+    if (prediction.tried_from == published_lcd) return;
+    prediction.tried_from = -1;
+
+    // The verified USA overlay's callback consumes the pending bit and then
+    // writes the target to POWCNT1. Check the code and literal before using
+    // its title-specific RAM layout.
+    int target = nds_powercontrol9() & 0x8000u ? 0 : 1;
+    const char* signal = "display control";
+    if (sonic_arm9_word(0x02338730u) == 0xe2110c02u &&
+        sonic_arm9_word(0x02338738u) == 0xe2110b01u &&
+        sonic_arm9_word(0x02338770u) == 0x0236aad8u) {
+        const uint32_t flags = sonic_arm9_word(0x0236aba0u);
+        if (flags & 0x200u) {
+            target = flags & 0x400u ? 0 : 1;
+            signal = "pending flag";
+        }
+    }
+    if (target == published_lcd) return;
+
+    // Give the next LCD at most one frame of lead. If the prediction fails,
+    // wait for an actual route change before attempting another.
+    prediction.tried_from = published_lcd;
+    prediction.expected_lcd = target;
+    view.focus = target;
+    std::fprintf(stderr, "[sonic-pc] Predicting LCD %d -> %d via %s\n",
+                 published_lcd, target, signal);
+}
+
+SonicFrameView sonic_frame_view(bool separate, bool fit, bool menu_open, int main_lcd,
+                               uint64_t now_ns) {
+    uint32_t scene_work = 0;
+    const SonicScene scene = sonic_current_scene(&scene_work);
+    // Both publisher logos are live on opposite LCDs during the native
+    // splash task. Give the first one 2.5 seconds before switching LCDs.
+    static bool was_splash = false;
+    static uint64_t splash_start_ns = 0;
+    if (scene == SonicScene::PublisherSplash && !was_splash)
+        splash_start_ns = now_ns;
+    was_splash = scene == SonicScene::PublisherSplash;
+    const bool map_stats = scene == SonicScene::ZoneMap;
+    const bool menu_art = scene == SonicScene::MainMenu || scene == SonicScene::CharacterSelect;
+    const bool zone_dialog = scene == SonicScene::ZoneDialog;
+    const bool selected = map_stats || menu_art || zone_dialog ||
+        scene == SonicScene::ZoneActSelect || scene == SonicScene::Selection;
+    const bool single_screen = !separate && !menu_open && g_sonic_pc.screen_mode;
+    const bool compose_menu = single_screen && menu_art;
+    const bool show_map_stats = single_screen && map_stats;
+    const bool map_menu = zone_dialog || scene == SonicScene::ZonePause ||
+        scene == SonicScene::ZoneActSelect;
+    static uint64_t last_map_ns = 0;
+    if (map_stats || map_menu) last_map_ns = now_ns;
+    const bool map_exit = scene == SonicScene::Other && last_map_ns &&
+        now_ns - last_map_ns < 1'000'000'000ull;
+    static uint64_t last_title_ns = 0;
+    if (scene == SonicScene::TitleScreen) last_title_ns = now_ns;
+    const bool title_exit = scene == SonicScene::Other && last_title_ns &&
+        now_ns - last_title_ns < 1'000'000'000ull;
+    const bool boot = title_exit || scene == SonicScene::PublisherSplash ||
+        scene == SonicScene::OpeningAnimation || scene == SonicScene::TitleScreen;
+    if (single_screen && boot) {
+        constexpr uint64_t splash_logo_ns = 2'500'000'000ull;
+        const int lcd = scene == SonicScene::OpeningAnimation ||
+            (was_splash && now_ns - splash_start_ns >= splash_logo_ns) ? 1 : 0;
+        SonicFrameView view{};
+        view.focus = lcd;
+        view.opening_art = scene == SonicScene::OpeningAnimation;
+        view.menu_art = view.opening_art;
+        view.title_prompt = scene == SonicScene::TitleScreen;
+        return view;
+    }
+    static uint64_t last_boss_intro_ns = 0;
+    static int last_boss_intro_lcd = 1;
+    const bool boss_intro = scene == SonicScene::BossTransition || scene == SonicScene::BossEntry;
+    const bool boss_loading = scene == SonicScene::Other && last_boss_intro_ns &&
+        now_ns - last_boss_intro_ns < 1'500'000'000ull;
+    if (single_screen && (boss_intro || boss_loading || scene == SonicScene::StageReady)) {
+        SonicFrameView view{};
+        view.focus = boss_loading ? last_boss_intro_lcd : main_lcd;
+        if (scene == SonicScene::BossTransition && scene_work <= 0x023ff424u) {
+            // The cutscene renders the two cameras in alternate frames.
+            // The model's signed height crosses zero as it reaches the upper LCD.
+            std::array<uint8_t, 4> height{};
+            bus_debug_copy(9, scene_work + 0xbd8u, height.data(), height.size());
+            view.focus = ((height[3] & 0x80u) != 0 ||
+                (height[0] | height[1] | height[2] | height[3]) == 0) ? 1 : 0;
+        }
+        if (boss_intro) {
+            last_boss_intro_ns = now_ns;
+            last_boss_intro_lcd = view.focus;
+        }
+        view.stage_ready_art = scene == SonicScene::BossEntry || scene == SonicScene::StageReady;
+        return view;
+    }
+    if (scene == SonicScene::Options) {
+        SonicFrameView view{};
+        view.focus = -1;
+        view.native_options = true;
+        return view;
+    }
+    static uint64_t last_special_scene_ns = 0;
+    static int last_special_lcd = 1;
+    const bool special_intro = scene == SonicScene::SpecialStageIntro;
+    const bool special_play = scene == SonicScene::SpecialStagePlay &&
+        !(bus_debug_read8(9, 0x022c4ef0u) & 1u);
+    const bool special_emeralds = scene == SonicScene::SpecialStageEmeralds;
+    if (special_intro || special_emeralds) {
+        last_special_scene_ns = now_ns;
+        // Engine B draws the wheel while Engine A draws the model.
+        last_special_lcd = special_emeralds ? (main_lcd == 0 ? 1 : 0) : 1;
+    } else if (scene != SonicScene::Other) {
+        last_special_scene_ns = 0;
+    }
+    const bool special_loading = scene == SonicScene::Other && last_special_scene_ns &&
+        now_ns - last_special_scene_ns < 1'500'000'000ull;
+    if (single_screen && (special_intro || special_loading || special_play || special_emeralds)) {
+        SonicFrameView view{};
+        view.focus = special_play ? 1 : last_special_lcd;
+        // After accepting touch, the DS draws the moving model through the
+        // former prompt area. Use the full touch LCD for that animation.
+        const bool show_prompt_layout = special_intro && scene_work >= 0x02000000u &&
+            scene_work <= 0x023fffd0u && !(scene_work & 3u) &&
+            static_cast<int32_t>(sonic_arm9_word(scene_work + 0x2cu)) <= 92;
+        view.menu_art = show_prompt_layout;
+        view.special_intro_art = show_prompt_layout;
+        view.special_stage_play = special_play;
+        return view;
+    }
+    if (compose_menu || show_map_stats || (single_screen && (map_menu || map_exit)))
+        return {1, false, false, false, false, false, false,
+                show_map_stats ? 0 : -1, false, show_map_stats, compose_menu,
+                compose_menu && scene == SonicScene::CharacterSelect};
     const bool boss = scene == SonicScene::BossBattle;
-    const bool player = boss || scene == SonicScene::Gameplay;
-    const bool game_paused = player && (bus_debug_read8(9, 0x022c4ef0u) & 1u) != 0;
+    const bool player = boss || scene == SonicScene::BossVictory ||
+        scene == SonicScene::Gameplay;
+    const bool game_paused = (boss || scene == SonicScene::Gameplay) &&
+        (bus_debug_read8(9, 0x022c4ef0u) & 1u) != 0;
     const bool force_dual = (fit || separate) && (menu_open || game_paused);
+    const bool boss_results = scene == SonicScene::Results &&
+        bus_debug_read8(9, 0x022c457du) == 2;
     // Engine A draws the regular-act start prompt and results on its routed LCD.
-    const bool focus_scene = player || (!separate &&
-        ((scene == SonicScene::StageReady && !menu_open) ||
-         (fit && scene == SonicScene::Results)));
+    const bool focus_scene = player || boss_results ||
+        (!separate && fit && scene == SonicScene::Results);
     return {
         sonic_pc_focus_screen(g_sonic_pc.screen_mode != 0, focus_scene && !force_dual, main_lcd),
         player,
-        scene == SonicScene::BossTransition || (scene == SonicScene::Selection && !menu_open),
-        !separate && !menu_open && g_sonic_pc.screen_mode != 0 && scene == SonicScene::BossEntry,
+        scene == SonicScene::BossTransition || (selected && !menu_open),
+        false,
         separate && boss,
+        scene == SonicScene::Gameplay && !game_paused,
+        boss,
     };
 }
 
@@ -227,7 +617,7 @@ bool sonic_apply_pc_video(FrontendPresentation& p, NdsFrontendOptions& options,
     return true;
 }
 
-bool sonic_apply_internal_resolution(int preset, int previous) {
+bool sonic_apply_internal_resolution(int preset, int previous, FrontendPresentation& p) {
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
     auto height = [](int index) -> uint16_t {
         return index ? kSonicRasterHeights[index] : 0;
@@ -239,22 +629,26 @@ bool sonic_apply_internal_resolution(int preset, int previous) {
     if (!nds_gpu3d_set_pc_raster_height(height(preset))) return false;
     if (nds_compute_host_active()) {
         if (nds_compute_host_make_current() && nds_gpu3d_use_compute_renderer()) return true;
-    } else if (nds_compute_host_start(nullptr, true) && nds_compute_host_active()) {
-        return true;
+    } else {
+        if (p.pc_gl_context)
+            SDL_GL_MakeCurrent(p.windows[0], static_cast<SDL_GLContext>(p.pc_gl_context));
+        if (nds_compute_host_start(nullptr, true, p.pc_gl_context) && nds_compute_host_active())
+            return true;
     }
     nds_gpu3d_set_pc_raster_height(height(previous));
 #else
     (void)previous;
+    (void)p;
 #endif
     return preset == 0;
 }
 
-void sonic_upload_screen(FrontendPresentation& p, int screen, int lcd, const uint32_t* pixels,
-                         int width, bool edge_smoothing, bool allow_raster) {
+bool sonic_upload_pc_raster(FrontendPresentation& p, int screen, int lcd,
+                            const uint32_t* pixels, int width, unsigned foreground) {
     p.raster_ready[screen] = false;
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
     NdsGpu2dPcRasterFrame layers{};
-    const uint32_t raster = allow_raster ? nds_gpu3d_pc_raster_texture() : 0;
+    const uint32_t raster = nds_gpu3d_pc_raster_texture();
     if (raster && width == 256 && nds_gpu2d_pc_raster_frame(lcd, &layers)) {
         const int raster_height = kSonicRasterHeights[p.pc_raster_preset];
         const int raster_width = (width * raster_height + 96) / 192;
@@ -287,13 +681,22 @@ void sonic_upload_screen(FrontendPresentation& p, int screen, int lcd, const uin
             p.raster_sizes[screen] = texture ? size : std::array<int, 2>{};
         }
         if (texture) {
+            SDL_SetTextureBlendMode(texture, foreground ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
             SDL_SetTextureScaleMode(texture, g_sonic_pc.filter == 0
                 ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);
+            if (p.pc_gl_context && !p.separate &&
+                nds_compute_host_pc_raster_shared() && SDL_FlushRenderer(renderer)) {
+                const auto name = static_cast<unsigned int>(SDL_GetNumberProperty(
+                    SDL_GetTextureProperties(texture), SDL_PROP_TEXTURE_OPENGL_TEXTURE_NUMBER, 0));
+                if (name) p.raster_ready[screen] = nds_compute_host_resolve_pc_raster(
+                    lcd, layers, pixels, raster, size[0], size[1], nullptr, 0, foreground,
+                    name, p.windows[0], p.pc_gl_context);
+            }
             void* destination = nullptr;
             int pitch = 0;
-            if (SDL_LockTexture(texture, nullptr, &destination, &pitch)) {
+            if (!p.raster_ready[screen] && SDL_LockTexture(texture, nullptr, &destination, &pitch)) {
                 p.raster_ready[screen] = nds_compute_host_resolve_pc_raster(
-                    lcd, layers, pixels, raster, size[0], size[1], destination, pitch);
+                    lcd, layers, pixels, raster, size[0], size[1], destination, pitch, foreground);
                 SDL_UnlockTexture(texture);
             }
             if (p.raster_ready[screen]) {
@@ -302,7 +705,7 @@ void sonic_upload_screen(FrontendPresentation& p, int screen, int lcd, const uin
                                  raster_width, raster_height, lcd + 1, size[0], size[1]);
                     p.raster_success_logged = true;
                 }
-                return;
+                return true;
             }
         }
         if (!p.raster_failure_logged) {
@@ -312,8 +715,18 @@ void sonic_upload_screen(FrontendPresentation& p, int screen, int lcd, const uin
     }
 #else
     (void)lcd;
-    (void)allow_raster;
+    (void)pixels;
+    (void)width;
+    (void)foreground;
 #endif
+    return false;
+}
+
+void sonic_upload_screen(FrontendPresentation& p, int screen, int lcd, const uint32_t* pixels,
+                         int width, bool edge_smoothing, bool allow_raster) {
+    p.raster_ready[screen] = false;
+    if (allow_raster && sonic_upload_pc_raster(p, screen, lcd, pixels, width, 0))
+        return;
     if (edge_smoothing && p.edge_textures[screen] && p.screen_widths[screen] == width) {
         p.edge_pixels.resize(static_cast<size_t>(width) * kScreenHeight * 4);
         sonic_scale2x(pixels, width, kScreenHeight, p.edge_pixels.data());
@@ -323,6 +736,77 @@ void sonic_upload_screen(FrontendPresentation& p, int screen, int lcd, const uin
     }
     p.edge_ready[screen] = false;
     SDL_UpdateTexture(p.textures[screen], nullptr, pixels, width * sizeof(uint32_t));
+}
+
+const uint32_t* sonic_opening_foreground(std::vector<uint32_t>& pixels,
+                                        const uint32_t* native, const uint32_t* objects) {
+    // The two portraits are drawn on an opaque bitmap. Clear the white backing
+    // connected to the edges while retaining white eyes, gloves and highlights.
+    constexpr int width = 256;
+    constexpr int height = 192;
+    constexpr int count = width * height;
+    const uint32_t matte = std::max({native[0], native[width - 1],
+                                    native[count - width], native[count - 1]});
+    if ((matte & 0x00ffffffu) < 0x00e0e0e0u) return objects;
+    pixels.assign(native, native + count);
+    std::array<uint16_t, count> queue;
+    size_t back = 0;
+    const auto enqueue = [&](int index) {
+        if (pixels[index] == matte && !objects[index]) {
+            pixels[index] = 0;
+            queue[back++] = static_cast<uint16_t>(index);
+        }
+    };
+    for (int x = 0; x < width; ++x) {
+        enqueue(x);
+        enqueue(count - width + x);
+    }
+    for (int y = 1; y < height - 1; ++y) {
+        enqueue(y * width);
+        enqueue(y * width + width - 1);
+    }
+    for (size_t front = 0; front < back; ++front) {
+        const int index = queue[front];
+        const int x = index % width;
+        if (x != 0) enqueue(index - 1);
+        if (x != width - 1) enqueue(index + 1);
+        if (index >= width) enqueue(index - width);
+        if (index < count - width) enqueue(index + width);
+    }
+    return pixels.data();
+}
+
+void sonic_draw_special_intro(SDL_Renderer* renderer, SDL_Texture* artwork,
+                              SDL_Texture* foreground, const SDL_Rect& screen) {
+    const auto position = [&](SDL_FRect rect) {
+        const float sx = screen.w / 256.0f;
+        const float sy = screen.h / 192.0f;
+        return SDL_FRect{screen.x + rect.x * sx, screen.y + rect.y * sy,
+                         rect.w * sx, rect.h * sy};
+    };
+    const SDL_FRect striped_edge{0, 0, 4, 192};
+    const SDL_FRect backdrop = position({0, 0, 256, 192});
+    SDL_RenderTexture(renderer, artwork, &striped_edge, &backdrop);
+    const SDL_FRect logo{0, 39, 256, 119};
+    const SDL_FRect logo_dest = position({5, 50, 169, 76});
+    SDL_RenderTexture(renderer, artwork, &logo, &logo_dest);
+
+    float width = 256;
+    float height = 192;
+    SDL_GetTextureSize(foreground, &width, &height);
+    const auto draw_foreground = [&](SDL_FRect crop, SDL_FRect destination) {
+        const float sx = width / 256.0f;
+        const float sy = height / 192.0f;
+        crop = {crop.x * sx, crop.y * sy, crop.w * sx, crop.h * sy};
+        destination = position(destination);
+        SDL_RenderTexture(renderer, foreground, &crop, &destination);
+    };
+    // Preserve the scrolling instructions and the HD model in their native
+    // positions. The touch prompt moves below the logo. The DS accepts a tap
+    // anywhere on this screen.
+    draw_foreground({0, 0, 126, 53}, {0, 0, 126, 53});
+    draw_foreground({126, 0, 130, 192}, {126, 0, 130, 192});
+    draw_foreground({8, 69, 116, 113}, {39, 126, 72, 64});
 }
 
 SDL_Rect sonic_screen_rect(int screen) {

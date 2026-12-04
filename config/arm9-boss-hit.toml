@@ -1,0 +1,155 @@
+[program]
+name = "arm9_boss_hit"
+id = "arm9_boss_hit"
+cpu = "arm9"
+isa = "armv5te"
+load_address = 0x022c5c80
+size = 0xa3e40
+entry_pc = 0x022c5cb4
+
+[identity]
+sha1 = "c47c076e88f8b777a39e740fd7c935d3cdb93fa9"
+
+[[entry_point]]
+addr = 0x022c5cb4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022c5cc0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022c5cec
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022c5cf4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022c5d08
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022c5d30
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022c5f68
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022c6980
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022c69ac
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022c69b8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022c6ac0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022c6b60
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022c6b70
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022c6bb4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022c74d0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca574
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca57c
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca584
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca588
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca590
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca594
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca59c
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca5ac
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca5b0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca5b4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca5b8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca5bc
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca890
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca898
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca89c
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca9cc
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca9d0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022ca9dc
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022cab0c
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022cab1c
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02347c40
+mode = "arm"

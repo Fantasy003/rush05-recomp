@@ -64,7 +64,7 @@
  #include "host_profile.h"
  
  #include <algorithm>
-@@ -269,6 +275,15 @@
+@@ -269,6 +275,17 @@
  
  constexpr int kScreenWidth = 256;
  constexpr int kScreenHeight = 192;
@@ -73,6 +73,8 @@
 +    return g_sonic_pc.border == 0 ? 0 : 4;
 +}
 +SonicScreenLayout g_sonic_screen_layout;
++SonicScreenRect g_sonic_title_button;
++constexpr SonicScreenRect kSonicTitlePromptSource{40, 79, 176, 26};
 +int g_sonic_main_screen=-1;
 +bool g_sonic_player_active=false;
 +SDL_Window* g_sonic_window=nullptr;
@@ -80,7 +82,7 @@
  
  enum class MphPrimeInputKind : uint8_t {
      None,
-@@ -866,43 +881,8 @@
+@@ -866,43 +883,8 @@
  #endif
  }
  
@@ -126,7 +128,7 @@
  
  SDL_GameController* open_first_controller() {
  #if defined(NDS_HAVE_SDL3)
-@@ -936,10 +916,12 @@
+@@ -936,10 +918,11 @@
  void set_touch_from_mouse(float x, float y, bool down,
                            NdsScreenLayout layout, int logical_width) {
      // Coordinates are expected in the renderer's logical DS-space.
@@ -134,7 +136,6 @@
 -        layout == NdsScreenLayout::Separate ? 0.0f : kScreenHeight;
 -    const float left =
 -        static_cast<float>((logical_width - kScreenWidth) / 2);
-+    if(g_sonic_focus_screen==0){nds_set_touch(0,0,false);return;}
 +    const auto& rect = g_sonic_screen_layout.lcd[1];
 +    const bool shared_window = layout != NdsScreenLayout::Separate;
 +    const float bottom_origin = shared_window ? rect.y : 0;
@@ -143,7 +144,7 @@
      if (!down || x < left || x >= left + kScreenWidth ||
          y < bottom_origin || y >= bottom_origin + kScreenHeight) {
          nds_set_touch(0, 0, false);
-@@ -968,7 +950,8 @@
+@@ -968,7 +951,8 @@
  }
  
  uint32_t drain_audio(const NdsAudioDevice& device, AudioQueue& queue,
@@ -153,7 +154,7 @@
      if (!device) return 0;
      std::array<int16_t, 2048> samples{};
      for (;;) {
-@@ -1010,6 +993,7 @@
+@@ -1010,6 +994,7 @@
                      queue_error = true;
                      return audio_queue_count(device, queue);
                  }
@@ -161,7 +162,7 @@
                  SDL_Delay(1);
              }
          }
-@@ -1024,6 +1008,7 @@
+@@ -1024,6 +1009,7 @@
      // buffered runway instead of having it slept away.
      uint32_t queued = audio_queue_count(device, queue);
      while (throttle && queued > pace_floor) {
@@ -169,7 +170,7 @@
          SDL_Delay(1);
          queued = audio_queue_count(device, queue);
      }
-@@ -1128,175 +1113,37 @@
+@@ -1128,175 +1114,37 @@
      return hash;
  }
  
@@ -370,11 +371,10 @@
  }
  
  const uint32_t* runtime_menu_overlay(RecompRuntimeUi* ui,
-@@ -1315,6 +1162,41 @@
-         ui, surface.data(), width, height, width * sizeof(uint32_t));
+@@ -1316,18 +1164,95 @@
      return surface.data();
  }
-+
+ 
 +// Sparse native LCD samples reject double images around moving objects
 +// without reading the full high-resolution frame back again.
 +struct SonicMotionRegion {
@@ -389,6 +389,7 @@
 +    SDL_Texture* images[4]{};
 +    std::array<std::array<SonicMotionRegion, 2>, 4> motion{};
 +    std::array<int, 4> geometry{};
++    std::array<int, 4> pan_lcd{-1, -1, -1, -1};
 +    int shown = -1;
 +    int queued = -1;
 +    int following = -1;
@@ -399,6 +400,7 @@
 +        shown = queued = following = -1;
 +        write = 0;
 +        queued_blended = false;
++        pan_lcd.fill(-1);
 +    }
 +    void clear() {
 +        for (auto*& image : images) {
@@ -409,11 +411,18 @@
 +        reset();
 +    }
 +};
- 
++
  struct FrontendPresentation {
      bool separate = false;
-@@ -1324,10 +1206,36 @@
+     bool gl_top = false;
++#if defined(NDS_HAVE_COMPUTE_RENDERER)
++    void* pc_gl_context = nullptr;
++#endif
+     SDL_Window* windows[2]{};
+     SDL_Renderer* renderers[2]{};
      SDL_Texture* textures[2]{};
++    SDL_Texture* focus_panel{};
++    SDL_Texture* menu_foreground{};
      SDL_Texture* sample_targets[2]{};
      uint32_t window_ids[2]{};
 +    std::array<int, 2> monitor_lcds{0, 1};
@@ -446,10 +455,19 @@
 +    int pc_raster_preset = 0;
 +    uint8_t pc_governor_stage = 0;
 +    std::vector<uint32_t> edge_pixels;
++    struct {
++        std::vector<uint32_t> pixels;
++        int lcd = -1;
++        unsigned frame = 0;
++        unsigned duration = 0;
++        float source = 0.f;
++        float position = 0.f;
++        float target = 0.f;
++    } camera_transition;
  };
  
  // docs/frame_interpolation.md, MVP blend mode. Holds the previous DS frame's
-@@ -1338,7 +1246,7 @@
+@@ -1338,7 +1263,7 @@
      std::vector<uint32_t> previous[2];
      std::vector<uint32_t> blended[2];
      int widths[2]{0, 0};
@@ -458,10 +476,14 @@
  };
  
  // 50/50 per-channel average, the alpha 0.5 midpoint the 120 Hz target wants.
-@@ -1381,6 +1289,15 @@
+@@ -1381,6 +1306,19 @@
  #endif
  
  void destroy_presentation(FrontendPresentation& presentation) {
++    if (presentation.focus_panel) SDL_DestroyTexture(presentation.focus_panel);
++    presentation.focus_panel = nullptr;
++    if (presentation.menu_foreground) SDL_DestroyTexture(presentation.menu_foreground);
++    presentation.menu_foreground = nullptr;
 +    for (auto& history : presentation.history) history.clear();
 +    for (auto*& texture : presentation.raster_textures) {
 +        if (texture) SDL_DestroyTexture(texture);
@@ -474,7 +496,24 @@
      for (SDL_Texture*& texture : presentation.sample_targets) {
          if (texture) SDL_DestroyTexture(texture);
          texture = nullptr;
-@@ -1467,16 +1384,46 @@
+@@ -1403,7 +1341,7 @@
+     presentation.windows[1] = nullptr;
+ }
+ 
+-SDL_Renderer* create_renderer(SDL_Window* window) {
++SDL_Renderer* create_renderer(SDL_Window* window, [[maybe_unused]] bool prefer_gl = false) {
+ #if defined(NDS_HAVE_SDL3)
+     // Driver order is NOT left to SDL3's default here. SDL3 orders its Windows
+     // render drivers direct3d11 first; SDL2 ordered direct3d (D3D9) first, and
+@@ -1434,6 +1372,7 @@
+                     forced, SDL_GetError());
+         }
+     }
++    if (!renderer && prefer_gl) renderer = SDL_CreateRenderer(window, "opengl");
+     if (!renderer) renderer = SDL_CreateRenderer(window, "direct3d");
+     if (!renderer) renderer = SDL_CreateRenderer(window, nullptr);
+     if (!renderer)
+@@ -1467,16 +1406,46 @@
  
  bool set_window_fullscreen(SDL_Window* window, NdsFullscreenMode mode) {
  #if defined(NDS_HAVE_SDL3)
@@ -524,7 +563,7 @@
  #else
      return SDL_RenderSetLogicalSize(renderer, width, height) == 0;
  #endif
-@@ -1725,8 +1672,8 @@
+@@ -1725,8 +1694,8 @@
          (presentation.gl_top
               ? static_cast<uint64_t>(SDL_WINDOW_OPENGL) : 0u);
      presentation.windows[0] = create_window(
@@ -535,7 +574,23 @@
          SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
          (presentation.separate ? presentation.screen_widths[0]
                                 : presentation.canvas_width) * kWindowScale,
-@@ -1750,7 +1697,7 @@
+@@ -1737,7 +1706,14 @@
+         return false;
+     }
+     if (!presentation.gl_top) {
+-        presentation.renderers[0] = create_renderer(presentation.windows[0]);
++        const bool prefer_gl = !presentation.separate && g_sonic_pc.internal_resolution == 7 &&
++            std::getenv("NDS_PC_RASTER_CPU_COPY") == nullptr;
++        presentation.renderers[0] = create_renderer(presentation.windows[0], prefer_gl);
++#if defined(NDS_HAVE_COMPUTE_RENDERER) && defined(NDS_HAVE_SDL3)
++        if (prefer_gl && presentation.renderers[0] &&
++            std::strcmp(SDL_GetRendererName(presentation.renderers[0]), "opengl") == 0)
++            presentation.pc_gl_context = SDL_GL_GetCurrentContext();
++#endif
+         if (!presentation.renderers[0]) {
+             std::fprintf(stderr, "[sdl] renderer failed: %s\n", SDL_GetError());
+             destroy_presentation(presentation);
+@@ -1750,7 +1726,7 @@
          int top_y = 0;
          SDL_GetWindowPosition(presentation.windows[0], &top_x, &top_y);
          presentation.windows[1] = create_window(
@@ -544,11 +599,12 @@
              top_x + presentation.screen_widths[0] * kWindowScale + 32,
              top_y,
              presentation.screen_widths[1] * kWindowScale,
-@@ -1853,10 +1800,17 @@
+@@ -1853,10 +1829,18 @@
      return true;
  }
  
 +#include "sonic_pc_video.inc"
++#include "sonic_focus_panel.h"
 +
  void render_screen(FrontendPresentation& presentation, int screen,
                     const SDL_Rect& destination) {
@@ -563,7 +619,7 @@
      if (presentation.sample_scale > 1 && presentation.sample_targets[screen]) {
          SDL_SetRenderTarget(renderer, presentation.sample_targets[screen]);
          SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-@@ -1873,6 +1827,9 @@
+@@ -1873,6 +1857,9 @@
      uint64_t draw = 0;
      uint64_t swap = 0;
      bool ok = true;
@@ -573,7 +629,7 @@
  };
  
  // All-or-nothing. The only fallible step is the renderer rebuild, so it runs
-@@ -1886,12 +1843,25 @@
+@@ -1886,12 +1873,25 @@
          uint8_t stage) {
      const uint8_t target_scale =
          stage >= 2u ? 1u : options.internal_resolution;
@@ -584,7 +640,7 @@
 +            ? std::min(g_sonic_pc.internal_resolution, preset_720p)
 +            : g_sonic_pc.internal_resolution;
 +        if (wanted != presentation.pc_raster_preset) {
-+            if (!sonic_apply_internal_resolution(wanted, presentation.pc_raster_preset))
++            if (!sonic_apply_internal_resolution(wanted, presentation.pc_raster_preset, presentation))
 +                return false;
 +            presentation.pc_raster_preset = wanted;
 +            presentation.raster_success_logged = false;
@@ -600,7 +656,7 @@
      nds_gpu3d_set_display_readback_latency(stage >= 1u);
      presentation.sample_scale =
          stage >= 2u ? 1 : presentation.configured_sample_scale;
-@@ -1913,7 +1883,360 @@
+@@ -1913,7 +1913,509 @@
      render_line(renderer, x, y + 2, x, y + 5);
  }
  
@@ -793,6 +849,79 @@
 +}
 +#endif
 +
++#if defined(NDS_HAVE_SDL3)
++int sonic_vertical_pan_rows(const SonicMotionRegion& old_image,
++                            const SonicMotionRegion& new_image) {
++    // Each group of 16 pixels contains a 4x4 tile, in tile-major order.
++    constexpr int width = SonicMotionRegion::columns * 4;
++    constexpr int height = SonicMotionRegion::rows * 4;
++    auto pixel = [](const SonicMotionRegion& image, int x, int y) {
++        return image.pixels[((y / 4) * SonicMotionRegion::columns + x / 4) *
++                            SonicMotionRegion::samples + (y % 4) * 4 + x % 4];
++    };
++    auto difference = [](uint32_t a, uint32_t b) {
++        int distance = 0;
++        for (int shift = 0; shift <= 16; shift += 8)
++            distance += std::abs(int((a >> shift) & 255u) - int((b >> shift) & 255u));
++        return distance;
++    };
++    int best = 256;
++    int runner_up = 256;
++    int best_y = 0;
++    for (int dy = -(height - 12); dy <= height - 12; ++dy) {
++        int score = 256;
++        for (int dx = -2; dx <= 2; ++dx) {
++            int error = 0;
++            int edges = 0;
++            int count = 0;
++            for (int y = std::max(0, dy) + 2; y < std::min(height, height + dy) - 2; ++y) {
++                for (int x = 5; x < width - 5; x += 2) {
++                    const uint32_t value = pixel(old_image, x, y);
++                    error += std::min(150, difference(value, pixel(new_image, x - dx, y - dy)));
++                    edges += difference(value, pixel(old_image, x + 1, y)) > 42;
++                    ++count;
++                }
++            }
++            if (edges * 10 >= count)
++                score = std::min(score, error / count);
++        }
++        if (score < best) {
++            runner_up = best;
++            best = score;
++            best_y = dy;
++        } else {
++            runner_up = std::min(runner_up, score);
++        }
++    }
++    return best <= 55 && runner_up >= best + 4 && std::abs(best_y) >= 2
++        ? best_y : 0;
++}
++
++bool sonic_draw_vertical_pan(SDL_Renderer* renderer,
++                             const SonicWindowFrameHistory& history,
++                             int frame, int next) {
++    const auto& old_image = history.motion[frame][0];
++    const auto& new_image = history.motion[next][0];
++    if (old_image.rect.w != new_image.rect.w || old_image.rect.h != new_image.rect.h)
++        return false;
++    const int rows = sonic_vertical_pan_rows(old_image, new_image);
++    if (!rows) {
++        std::fprintf(stderr, "[sonic-pc] Lookahead %d -> %d: no confident vertical match\n",
++                     history.pan_lcd[frame], history.pan_lcd[next]);
++        return false;
++    }
++    std::fprintf(stderr, "[sonic-pc] Lookahead %d -> %d: pan %d DS pixels\n",
++                 history.pan_lcd[frame], history.pan_lcd[next], rows * 4);
++    const float width = static_cast<float>(history.geometry[2]);
++    const float height = static_cast<float>(history.geometry[3]);
++    const float dy = static_cast<float>(rows * 4 * old_image.rect.h) / (2 * kScreenHeight);
++    const SDL_FRect incoming{0, dy, width, height};
++    const SDL_FRect outgoing{0, -dy, width, height};
++    return SDL_RenderTexture(renderer, history.images[next], nullptr, &incoming) &&
++           SDL_RenderTexture(renderer, history.images[frame], nullptr, &outgoing);
++}
++#endif
++
 +bool sonic_draw_history(FrontendPresentation& p, int window, int frame, int blend = -1) {
 +    auto* renderer = p.renderers[window];
 +    const auto& history = p.history[window];
@@ -800,6 +929,14 @@
 +    const uint8_t background = g_sonic_pc.border == 1 ? 0 : 20;
 +    SDL_SetRenderDrawColor(renderer, background, background, background, 255);
 +    SDL_RenderClear(renderer);
++#if defined(NDS_HAVE_SDL3)
++    if (blend >= 0 && history.pan_lcd[frame] >= 0 && history.pan_lcd[blend] >= 0 &&
++        history.pan_lcd[frame] != history.pan_lcd[blend]) {
++        if (sonic_draw_vertical_pan(renderer, history, frame, blend)) return true;
++        render_texture(renderer, history.images[frame], &rect);
++        return false;
++    }
++#endif
 +    render_texture(renderer, history.images[frame], &rect);
 +    if (blend >= 0) {
 +        auto* next = history.images[blend];
@@ -837,8 +974,10 @@
 +                blend = history.queued;
 +                history.queued_blended = true;
 +                window_type = SonicPresentType::Blended;
-+            } else if (!p.history_blends || history.queued_blended ||
-+                       (window && !p.history_blend_secondary)) {
++            } else if ((!p.history_blends &&
++                        (history.pan_lcd[history.queued] < 0 || history.following >= 0)) ||
++                       (p.history_blends && (history.queued_blended ||
++                                             (window && !p.history_blend_secondary)))) {
 +                // If the producer missed the previous midpoint, preserve the
 +                // pair for the next one instead of repeatedly outrunning it.
 +                history.shown = history.queued;
@@ -848,8 +987,13 @@
 +                window_type = SonicPresentType::Native;
 +            }
 +        }
++        if (!p.history_blends && window_type == SonicPresentType::Native && history.queued >= 0 &&
++            history.pan_lcd[history.shown] >= 0 && history.pan_lcd[history.queued] >= 0 &&
++            history.pan_lcd[history.shown] != history.pan_lcd[history.queued])
++            blend = history.queued;
 +        const bool blended = sonic_draw_history(p, window, history.shown, blend);
-+        if (blend >= 0 && !blended) window_type = SonicPresentType::Repeated;
++        if (blended) window_type = SonicPresentType::Blended;
++        else if (blend >= 0 && p.history_blends) window_type = SonicPresentType::Repeated;
 +        if (!window) type = window_type;
 +        windows |= 1u << window;
 +    }
@@ -930,7 +1074,10 @@
 +        // Keep two completed frames ahead before starting the display clock.
 +        // A late producer frame usually spends that runway instead of
 +        // repeating a displayed image.
-+        if (p.history[0].following < 0) return;
++        const auto& primary = p.history[0];
++        if (primary.following < 0 &&
++            (primary.queued < 0 || primary.pan_lcd[primary.shown] < 0 ||
++             primary.pan_lcd[primary.queued] < 0)) return;
 +        const uint64_t start = SDL_GetPerformanceCounter();
 +        for (int window = 0; window < 2; ++window) {
 +            if (windows & (1u << window))
@@ -954,6 +1101,64 @@
 +    }
 +}
 +
++const uint32_t* sonic_shared_camera_frame(FrontendPresentation& presentation,
++                                         const SonicFrameView& view,
++                                         const uint32_t* top, int top_width,
++                                         const uint32_t* bottom, int bottom_width,
++                                         bool allowed) {
++    static const bool enabled = [] {
++        const char* value = std::getenv("NDS_SONIC_SHARED_CAMERA");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    auto& pan = presentation.camera_transition;
++    if (!enabled || !allowed || !view.pan_gameplay || view.focus < 0 ||
++        presentation.separate || top_width != kScreenWidth || bottom_width != kScreenWidth) {
++        pan.lcd = -1;
++        pan.duration = 0;
++        return nullptr;
++    }
++    int gap_height = 0;
++    const uint32_t* gap = nds_gpu2d_sonic_camera_gap(&gap_height);
++    const int distance = kScreenHeight + gap_height;
++    if (pan.lcd != view.focus) {
++        if (pan.lcd >= 0 && gap) {
++            pan.source = pan.duration ? pan.position :
++                (pan.lcd ? static_cast<float>(distance) : 0.f);
++            pan.target = view.focus ? static_cast<float>(distance) : 0.f;
++            pan.frame = 0;
++            pan.duration = 20;
++            std::fprintf(stderr, "[sonic-pc] Shared camera %d -> %d; %d reconstructed rows\n",
++                         pan.lcd, view.focus, gap_height);
++        } else {
++            pan.duration = 0;
++        }
++        pan.lcd = view.focus;
++    }
++    if (!gap || !pan.duration) {
++        pan.duration = 0;
++        return nullptr;
++    }
++
++    const float t = static_cast<float>(++pan.frame) / pan.duration;
++    pan.position = pan.source + (pan.target - pan.source) * t * t * (3.f - 2.f * t);
++    if (pan.frame == pan.duration) {
++        pan.duration = 0;
++        std::fprintf(stderr, "[sonic-pc] Shared camera complete\n");
++        return nullptr;
++    }
++    const int origin = std::clamp(static_cast<int>(pan.position + 0.5f), 0, distance);
++    pan.pixels.resize(kScreenWidth * kScreenHeight);
++    for (int y = 0; y < kScreenHeight; ++y) {
++        const int world_y = origin + y;
++        const uint32_t* row;
++        if (world_y < kScreenHeight) row = top + world_y * kScreenWidth;
++        else if (world_y < distance) row = gap + (world_y - kScreenHeight) * kScreenWidth;
++        else row = bottom + (world_y - distance) * kScreenWidth;
++        std::copy_n(row, kScreenWidth, pan.pixels.data() + y * kScreenWidth);
++    }
++    return pan.pixels.data();
++}
++
  PresentationTicks present_screens(FrontendPresentation& presentation,
 +                                  const SonicFrameView& view,
 +                                  uint64_t deadline_ns,
@@ -961,7 +1166,7 @@
                                    const uint32_t* top_pixels,
                                    int top_width,
                                    const uint32_t* bottom_pixels,
-@@ -1922,12 +2245,16 @@
+@@ -1922,12 +2424,17 @@
                                    bool virtual_stylus_visible,
                                    float virtual_stylus_x,
                                    float virtual_stylus_y,
@@ -969,7 +1174,8 @@
 +                                  const char* savestate_notice,
 +                                  uint64_t history_interval_ns = 0,
 +                                  bool history_blends = false,
-+                                  bool history_blend_secondary = false) {
++                                  bool history_blend_secondary = false,
++                                  bool compose_camera = false) {
      PresentationTicks ticks{};
      if (presentation.gl_top) {
  #if defined(NDS_HAVE_COMPUTE_RENDERER)
@@ -979,7 +1185,7 @@
          NdsComputePresentTicks gl_ticks{};
          if (!nds_compute_host_present_top(
                  top_pixels, static_cast<uint16_t>(top_width),
-@@ -1939,6 +2266,7 @@
+@@ -1939,6 +2446,7 @@
          ticks.upload += gl_ticks.upload;
          ticks.draw += gl_ticks.draw;
          ticks.swap += gl_ticks.swap;
@@ -987,7 +1193,7 @@
          bottom_pixels = runtime_menu_overlay(
              runtime_ui, bottom_pixels, bottom_width, kScreenHeight);
          uint64_t start = SDL_GetPerformanceCounter();
-@@ -1963,65 +2291,226 @@
+@@ -1963,65 +2471,405 @@
  #endif
          return ticks;
      }
@@ -1061,6 +1267,7 @@
 +        if (focus >= 0 && !view.boss_hud) layout.lcd[1 - focus] = {};
 +    }
 +    g_sonic_screen_layout = layout;
++    g_sonic_title_button = {};
 +    const bool use_history = history_interval_ns != 0;
 +    if (use_history) {
 +        // A readback can occupy the main thread. Give a nearby display slot
@@ -1075,16 +1282,73 @@
 -                      bottom_width * sizeof(uint32_t));
 -    ticks.upload += SDL_GetPerformanceCounter() - start;
      if (!presentation.separate) {
-+        if (focus != 1) sonic_upload_screen(presentation, 0, 0, top_pixels, top_width, smooth_edges, !menu_open);
-+        if (focus != 0) sonic_upload_screen(presentation, 1, 1, bottom_pixels, bottom_width, smooth_edges, !menu_open);
++        const auto* camera_pixels = compose_camera
++            ? sonic_shared_camera_frame(presentation, view, top_pixels, top_width,
++                                        bottom_pixels, bottom_width,
++                                        !menu_open && !virtual_stylus_visible)
++            : nullptr;
++        bool menu_art_ready = false;
++        if (view.menu_art) {
++            const auto* foreground = nds_gpu2d_menu_foreground();
++            if (foreground && !presentation.menu_foreground) {
++                presentation.menu_foreground = SDL_CreateTexture(presentation.renderers[0],
++                    SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 256, 192);
++                if (presentation.menu_foreground) {
++                    SDL_SetTextureBlendMode(presentation.menu_foreground, SDL_BLENDMODE_BLEND);
++                    set_texture_scale_nearest(presentation.menu_foreground);
++                }
++            }
++            if (foreground && presentation.menu_foreground) {
++                const bool hd_foreground = (view.opening_art || view.special_intro_art) &&
++                    sonic_upload_pc_raster(presentation, 1, 1, bottom_pixels, bottom_width,
++                                           view.foreground_layers());
++                if (view.opening_art && !hd_foreground) {
++                    foreground = sonic_opening_foreground(presentation.edge_pixels,
++                        nds_gpu2d_framebuffer(1), foreground);
++                }
++                menu_art_ready = hd_foreground || SDL_UpdateTexture(presentation.menu_foreground, nullptr,
++                    foreground, 256 * sizeof(uint32_t));
++            }
++            if (menu_art_ready) {
++                if (view.opening_art || view.special_intro_art) {
++                    // The composited foreground owns raster slot 1. The logo uses
++                    // its native texture, which must not reset that raster.
++                    SDL_UpdateTexture(presentation.textures[1], nullptr,
++                                      nds_gpu2d_framebuffer(0), 256 * sizeof(uint32_t));
++                } else {
++                    sonic_upload_screen(presentation, 1, 0, top_pixels,
++                        top_width, smooth_edges && !view.character_art, false);
++                }
++            }
++        }
++        if (focus != 1)
++            sonic_upload_screen(presentation, 0, 0, camera_pixels ? camera_pixels : top_pixels,
++                                top_width, smooth_edges, !menu_open && !camera_pixels);
++        if (menu_art_ready && view.character_art)
++            sonic_upload_pc_raster(presentation, 1, 1, bottom_pixels, bottom_width, view.foreground_layers());
++        if (focus != 0 && !menu_art_ready)
++            sonic_upload_screen(presentation, 1, 1, camera_pixels ? camera_pixels : bottom_pixels,
++                                bottom_width, smooth_edges, !menu_open && !camera_pixels);
++        if (view.stage_ready_art) {
++            const int art_lcd = 1 - focus;
++            sonic_upload_screen(presentation, art_lcd, art_lcd,
++                                nds_gpu2d_framebuffer(art_lcd), 256, false, false);
++        }
 +        ticks.upload += SDL_GetPerformanceCounter() - start;
          SDL_Renderer* renderer = presentation.renderers[0];
          start = SDL_GetPerformanceCounter();
 -        SDL_SetRenderDrawColor(renderer, 20, 20, 20, 255);
 +        const bool captured = use_history && sonic_begin_history(presentation, 0, layout);
 +        if (!captured) presentation.history[0].reset();
-+        if (captured && history_blends && g_sonic_pc.internal_resolution) {
-+            auto& history = presentation.history[0];
++        static const bool lookahead_pan = [] {
++            const char* value = std::getenv("NDS_SONIC_TRANSITION_LOOKAHEAD");
++            return value && std::strcmp(value, "1") == 0;
++        }();
++        auto& history = presentation.history[0];
++        const bool can_pan = captured && lookahead_pan && view.pan_gameplay &&
++                             focus >= 0 && !menu_open && !virtual_stylus_visible;
++        history.pan_lcd[history.write] = can_pan ? focus : -1;
++        if (captured && (can_pan || (history_blends && g_sonic_pc.internal_resolution))) {
 +            auto& regions = history.motion[history.write];
 +            // A focused LCD uses the same region even when the game changes LCDs.
 +            if (focus >= 0) {
@@ -1117,13 +1381,134 @@
 +        const SDL_Rect bottom_rect = sonic_screen_rect(1);
 +        if (focus != 1) {
 +            sonic_draw_frame(renderer, top_rect);
-+            render_screen(presentation, 0, top_rect);
++            auto image = top_rect;
++            if (view.stage_ready_art) image.h -= 27;
++            render_screen(presentation, 0, image);
 +        }
 +        if (focus != 0) {
 +            sonic_draw_frame(renderer, bottom_rect);
-+            render_screen(presentation, 1, bottom_rect);
++            if (menu_art_ready && view.special_intro_art) {
++                auto* foreground = presentation.raster_ready[1]
++                    ? presentation.raster_textures[1] : presentation.menu_foreground;
++                sonic_draw_special_intro(renderer, presentation.textures[1], foreground, bottom_rect);
++            } else if (menu_art_ready && view.character_art) {
++                // The selection prompt on the artwork LCD sits under the
++                // touch controls in this layout. Crop it out of the backdrop.
++                SDL_Texture* art = presentation.textures[1];
++                const SDL_FRect source{0, 0, 256, 151};
++                const SDL_FRect destination{float(bottom_rect.x), float(bottom_rect.y),
++                                            float(bottom_rect.w), float(bottom_rect.h)};
++                SDL_SetTextureColorMod(art, 190, 190, 190);
++                SDL_RenderTexture(renderer, art, &source, &destination);
++                SDL_SetTextureColorMod(art, 255, 255, 255);
++            } else if (menu_art_ready && view.opening_art) {
++                render_texture(renderer, presentation.textures[1], &bottom_rect);
++            } else {
++                auto image = bottom_rect;
++                if (view.stage_ready_art) image.h -= 27;
++                render_screen(presentation, 1, image);
++            }
++            if (menu_art_ready && !view.special_intro_art) {
++                SDL_Texture* foreground = (view.character_art || view.opening_art) &&
++                    presentation.raster_ready[1]
++                    ? presentation.raster_textures[1] : presentation.menu_foreground;
++                render_texture(renderer, foreground, &bottom_rect);
++            }
 +            if (virtual_stylus_visible)
 +                draw_virtual_stylus(renderer, bottom_rect, virtual_stylus_x, virtual_stylus_y);
++        }
++        if (view.stage_ready_art) {
++            const auto& screen = focus == 0 ? top_rect : bottom_rect;
++            auto* art = presentation.textures[1 - focus];
++            const auto labels = sonic_stage_ready_labels(nds_gpu2d_framebuffer(1 - focus));
++            if (!presentation.focus_panel) {
++                presentation.focus_panel = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
++                    SDL_TEXTUREACCESS_STREAMING, 204, 126);
++            }
++            // Linear filtering can sample past the label rectangle. Initialize
++            // a transparent pixel on every side of it in the shared texture.
++            constexpr int pitch = kSonicStageLabelsWidth + 2;
++            constexpr int rows = kSonicStageLabelsHeight + 2;
++            std::array<uint32_t, pitch * rows> padded{};
++            for (int y = 0; y < kSonicStageLabelsHeight; ++y) {
++                std::copy_n(labels.data() + y * kSonicStageLabelsWidth, kSonicStageLabelsWidth,
++                            padded.data() + (y + 1) * pitch + 1);
++            }
++            const SDL_Rect region{0, 0, pitch, rows};
++            if (presentation.focus_panel && SDL_UpdateTexture(presentation.focus_panel, &region,
++                    padded.data(), pitch * sizeof(uint32_t))) {
++                SDL_SetTextureBlendMode(presentation.focus_panel, SDL_BLENDMODE_BLEND);
++                const SDL_FRect sample{1, 1, kSonicStageLabelsWidth, kSonicStageLabelsHeight};
++                const SDL_FRect dest{float(screen.x + screen.w - 83), float(screen.y + 48), 79, 54};
++                SDL_RenderTexture(renderer, presentation.focus_panel, &sample, &dest);
++            }
++            const SDL_FRect banner{0, 149, 256, 31};
++            const SDL_FRect banner_dest{float(screen.x), float(screen.y + screen.h - 27),
++                                        float(screen.w), 27};
++            SDL_RenderTexture(renderer, art, &banner, &banner_dest);
++        }
++        if (view.panel_lcd >= 0) {
++            const SDL_Rect crop = view.map_stats ? SDL_Rect{8, 7, 121, 126} :
++                view.rings_panel ? SDL_Rect{14, 100, 204, 39} : SDL_Rect{8, 77, 120, 65};
++            const auto& game = focus == 0 ? top_rect : bottom_rect;
++            const float width = game.w * (view.map_stats ? 0.25f :
++                view.rings_panel ? 0.36f : 0.25f);
++            const SDL_FRect dest{game.x + game.w - width - 3, game.y + 3.0f, width, width * crop.h / crop.w};
++            if (!presentation.focus_panel)
++                presentation.focus_panel = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
++                    SDL_TEXTUREACCESS_STREAMING, 204, 126);
++            const auto* pixels = nds_gpu2d_framebuffer(view.panel_lcd);
++            const SDL_Rect region{0,0,crop.w,crop.h};
++            const SDL_FRect sample{0,0,float(crop.w),float(crop.h)};
++            if (presentation.focus_panel && SDL_UpdateTexture(presentation.focus_panel, &region,
++                    pixels + crop.y * 256 + crop.x, 256 * sizeof(uint32_t)))
++                SDL_RenderTexture(renderer, presentation.focus_panel, &sample, &dest);
++        }
++        if (view.title_prompt) {
++            const auto& crop = kSonicTitlePromptSource;
++            const auto* start_pixels = nds_gpu2d_framebuffer(1) + crop.y * 256 + crop.x;
++            const auto color = [&](int x, int y) {
++                return start_pixels[y * 256 + x] & 0x00ffffffu;
++            };
++            // The original bar is drawn into the lower LCD's backgrounds.
++            // Wait for its outline so the intro fade cannot populate this crop.
++            const bool visible = color(24, 2) < 0x00404040u &&
++                color(88, 2) < 0x00404040u && color(150, 2) < 0x00404040u &&
++                color(88, 22) < 0x00404040u && color(24, 4) > 0x00808080u;
++            if (visible) {
++                std::array<uint32_t, kSonicTitlePromptSource.w * kSonicTitlePromptSource.h> button_pixels{};
++                // Use the bar's outline for coverage so the antialiased glyphs
++                // inside it retain their pixels even when they have a color tint.
++                const auto gray = [&](int x, int y) {
++                    const auto rgb = color(x, y);
++                    return rgb == (rgb & 0xffu) * 0x010101u;
++                };
++                for (int y = 0; y < crop.h; ++y) {
++                    int left = 0;
++                    int right = crop.w - 1;
++                    while (left <= right && !gray(left, y)) ++left;
++                    while (right > left && !gray(right, y)) --right;
++                    for (int x = left; x <= right; ++x) {
++                        const uint32_t rgb = color(x, y);
++                        const uint32_t neutral = ((rgb >> 16) + 2 * ((rgb >> 8) & 0xffu) +
++                                                  (rgb & 0xffu) + 2) / 4;
++                        button_pixels[y * crop.w + x] = 0xff000000u | (neutral * 0x010101u);
++                    }
++                }
++                if (!presentation.focus_panel)
++                    presentation.focus_panel = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
++                        SDL_TEXTUREACCESS_STREAMING, 204, 126);
++                const SDL_Rect region{0, 0, crop.w, crop.h};
++                if (presentation.focus_panel && SDL_UpdateTexture(presentation.focus_panel, &region,
++                        button_pixels.data(), crop.w * sizeof(uint32_t))) {
++                    SDL_SetTextureBlendMode(presentation.focus_panel, SDL_BLENDMODE_BLEND);
++                    const SDL_FRect sample{0, 0, float(crop.w), float(crop.h)};
++                    const SDL_FRect button{float(top_rect.x + (top_rect.w - crop.w) / 2),
++                                           float(top_rect.y + 126), float(crop.w), float(crop.h)};
++                    SDL_RenderTexture(renderer, presentation.focus_panel, &sample, &button);
++                    g_sonic_title_button = {int(button.x), int(button.y), crop.w, crop.h};
++                }
++            }
 +        }
 +        draw_savestate_notice(renderer, focus == 0 ? top_rect : bottom_rect, savestate_notice);
          ticks.draw += SDL_GetPerformanceCounter() - start;
@@ -1257,7 +1642,7 @@
      SDL_SetMainReady();
      // SDL_INIT_TIMER matters on Windows: it raises the OS timer resolution
      // to 1 ms (SDL_HINT_TIMER_RESOLUTION default). Without it SDL_Delay(1)
-@@ -2044,9 +2533,16 @@
+@@ -2044,9 +2892,16 @@
      }
  #endif
      FrontendPresentation presentation{};
@@ -1275,7 +1660,7 @@
      }
      const int bottom_logical_width = presentation.separate
          ? presentation.screen_widths[1]
-@@ -2055,10 +2551,6 @@
+@@ -2055,10 +2910,6 @@
          (bottom_logical_width - kScreenWidth) / 2;
      const int top_content_left = presentation.separate
          ? 0 : (presentation.canvas_width - presentation.screen_widths[0]) / 2;
@@ -1286,7 +1671,7 @@
      std::fprintf(stderr,
          "[sdl] layout=%s fullscreen=%s adaptive=%s supersampling=%ux aa=%ux "
          "internal=%ux\n",
-@@ -2116,8 +2608,17 @@
+@@ -2116,8 +2967,17 @@
      // Activate only after every fallible visible-frontend allocation. From
      // here onward teardown always destroys the compute renderer while this
      // context is current.
@@ -1294,7 +1679,7 @@
 -            presentation.gl_top ? presentation.windows[0] : nullptr)) {
 +    if (g_sonic_pc.internal_resolution && !presentation.gl_top &&
 +        !options.adaptive_screens && options.internal_resolution == 1) {
-+        if (!sonic_apply_internal_resolution(g_sonic_pc.internal_resolution, 0)) {
++        if (!sonic_apply_internal_resolution(g_sonic_pc.internal_resolution, 0, presentation)) {
 +            std::fprintf(stderr, "[sonic-pc] Saved 3D resolution unavailable; using native\n");
 +            g_sonic_pc.internal_resolution = 0;
 +        }
@@ -1306,7 +1691,28 @@
          destroy_presentation(presentation);
          SDL_Quit();
          return 1;
-@@ -2158,60 +2659,22 @@
+@@ -2143,14 +3003,18 @@
+     }
+ #endif
+ 
++    const auto governor_mode =
++        options.perf_governor_mode == NdsPerfGovernorMode::Auto &&
++        !g_sonic_pc.performance_governor
++            ? NdsPerfGovernorMode::Off : options.perf_governor_mode;
+     NdsPerfGovernorState perf_governor{};
+     nds_perf_governor_init(&perf_governor,
+-                           options.perf_governor_mode);
++                           governor_mode);
+     // Governor off is byte-identical to the pre-governor frontend: the scale,
+     // the HD emit flag and the readback latency were all already established
+     // above from the options, so there is nothing to apply and no new way to
+     // fail at startup.
+-    if (options.perf_governor_mode != NdsPerfGovernorMode::Off &&
++    if (governor_mode != NdsPerfGovernorMode::Off &&
+         !apply_performance_governor_stage(
+             options, presentation, perf_governor.stage)) {
+         destroy_presentation(presentation);
+@@ -2158,60 +3022,22 @@
          return 1;
      }
  
@@ -1381,7 +1787,21 @@
  
      AudioQueue audio_queue{};
      SDL_AudioSpec want{};
-@@ -2333,38 +2796,61 @@
+@@ -2319,6 +3145,7 @@
+     uint16_t keyboard_pressed = 0;
+     uint16_t controller_pressed = 0;
+     uint16_t mouse_pressed = 0;
++    unsigned title_start_frames = 0;
+     uint16_t mph_prime_pressed = 0;
+     // Left analog stick mapped to the D-pad (movement in MPH, menus
+     // everywhere), kept separate from button-event state so a wobbling
+@@ -2328,43 +3155,66 @@
+         nds_set_key_mask(static_cast<uint16_t>(
+             0x0FFFu &
+             ~(keyboard_pressed | controller_pressed | mouse_pressed |
+-              mph_prime_pressed | stick_pressed)));
++              mph_prime_pressed | stick_pressed | (title_start_frames ? 1u << 3 : 0u))));
+     };
      publish_keys();
      nds_set_touch(0, 0, false);
      bool running = true;
@@ -1408,7 +1828,7 @@
 +        const int active_preset = presentation.pc_governor_stage >= 2u
 +            ? std::min(preset, 4) : preset;
 +        const bool applied = active_preset == presentation.pc_raster_preset ||
-+            sonic_apply_internal_resolution(active_preset, presentation.pc_raster_preset);
++            sonic_apply_internal_resolution(active_preset, presentation.pc_raster_preset, presentation);
 +        if (applied) {
 +            presentation.pc_raster_preset = active_preset;
 +            for (int screen = 0; screen < 2; ++screen) {
@@ -1461,7 +1881,7 @@
      bool compute_failed = false;
      bool mouse_down = false;
      bool touch_release_pending = false;
-@@ -2653,6 +3139,7 @@
+@@ -2653,6 +3503,7 @@
          std::fprintf(stderr, "[sdl] relative mouse captured\n");
      };
      uint64_t shown_frames = 0;
@@ -1469,7 +1889,7 @@
      uint64_t synthetic_presents = 0;
      FrameBlendCache blend_cache{};
      uint64_t fps_frames = 0;
-@@ -2712,15 +3199,17 @@
+@@ -2712,15 +3563,21 @@
      };
      auto finish_runtime_menu_input = [&](bool was_open) {
          if (runtime_menu_state.close_requested) {
@@ -1486,10 +1906,14 @@
      uint32_t audio_min_queue = std::numeric_limits<uint32_t>::max();
      uint32_t audio_max_queue = 0;
 +    bool sonic_menu_paused=false;
++    bool was_native_options = false;
++    SonicContinuousCamera continuous_camera;
++    const bool camera_supported = options.savestate_rom_sha1 ==
++        "bc617530bb9b6e4179f2e54d7816c38676812dde";
      uint64_t host_key_presses = 0;
      uint64_t host_touch_presses = 0;
      int last_touch_event_x = -1;
-@@ -2790,7 +3279,7 @@
+@@ -2790,7 +3647,7 @@
          g_input_debug.virtual_stylus_y =
              static_cast<int>(std::lround(mph_virtual_y));
          g_input_debug.top_window_id = presentation.window_ids[0];
@@ -1498,7 +1922,7 @@
          g_input_debug.bottom_content_left = bottom_content_left;
          g_input_debug.separate = presentation.separate ? 1 : 0;
      };
-@@ -2805,7 +3294,20 @@
+@@ -2805,7 +3662,20 @@
      std::string savestate_notice;
      uint64_t savestate_notice_until = 0;
  
@@ -1519,7 +1943,7 @@
  #if defined(NDS_HAVE_COMPUTE_RENDERER)
          if (!nds_compute_host_make_current()) {
              std::fprintf(stderr, "[gpu3d] lost compute GL context: %s\n",
-@@ -3016,6 +3518,18 @@
+@@ -3016,6 +3886,18 @@
          }
          SDL_Event event{};
          while (SDL_PollEvent(&event)) {
@@ -1538,7 +1962,7 @@
              convert_mouse_event_to_logical_coordinates(event, presentation);
              if (event.type == SDL_QUIT) {
                  release_relative_mouse();
-@@ -3063,9 +3577,21 @@
+@@ -3063,9 +3945,21 @@
                               (int)event.key.repeat);
              }
              if (event.type == SDL_KEYDOWN || event.type == SDL_KEYUP) {
@@ -1560,17 +1984,35 @@
                  const bool known = runtime_menu_key_input(
                      scancode, &menu_input);
                  if (known && runtime_ui &&
-@@ -3133,7 +3659,8 @@
+@@ -3088,6 +3982,7 @@
+                     function_key, sdl_event_shift(event), false,
+                     &state_command);
+                 if (state_shortcut) {
++                    continuous_camera.restore();
+                     const NdsSavestateSlotResult result =
+                         nds_savestate_slot_execute(
+                             options.savestate_directory,
+@@ -3117,7 +4012,7 @@
+                         // governor is terminally disabled: the installed state
+                         // is then whatever survived the failure.
+                         if (!perf_governor.apply_failed &&
+-                            options.perf_governor_mode !=
++                            governor_mode !=
+                                 NdsPerfGovernorMode::Off &&
+                             !apply_performance_governor_stage(
+                                 options, presentation,
+@@ -3133,7 +4028,9 @@
                                  perf_governor.stage, perf_governor.stage,
                                  "apply_failed");
                          }
 -                        blend_cache.valid = false;
 +                        blend_cache.lcd_mask = 0;
 +                        sonic_reset_history(presentation);
++                        was_native_options = false;
                          // A load re-primes the machine, so it also opens a new
                          // digest epoch: it is the only alignment point two
                          // independently launched processes share, since
-@@ -3219,8 +3746,27 @@
+@@ -3219,8 +4116,27 @@
                  event.type == SDL_CONTROLLERBUTTONUP) {
                  RecompRuntimeUiInput menu_input{};
                  const bool was_open = runtime_menu_open();
@@ -1600,7 +2042,21 @@
                  if (runtime_menu_controller_input(button, &menu_input) &&
                      runtime_ui &&
                      recomp_runtime_ui_handle_input(
-@@ -3276,10 +3822,16 @@
+@@ -3272,14 +4188,30 @@
+                 event.type == SDL_MOUSEBUTTONDOWN &&
+                 event.button.button == SDL_BUTTON_LEFT &&
+                 event.button.windowID == presentation.window_ids[0];
++            if (primary_left_down && g_sonic_title_button.w) {
++                const auto& button = g_sonic_title_button;
++                if (event.button.x >= button.x && event.button.x < button.x + button.w &&
++                    event.button.y >= button.y && event.button.y < button.y + button.h) {
++                    // Let the native title handler see a Start press even on a quick click.
++                    title_start_frames = 2;
++                    publish_keys();
++                    continue;
++                }
++            }
+             const bool bottom_left_down =
                  event.type == SDL_MOUSEBUTTONDOWN &&
                  event.button.button == SDL_BUTTON_LEFT &&
                  presentation.separate &&
@@ -1618,7 +2074,7 @@
              const NdsStackedRelativeMouseRoute stacked_left_route =
                  primary_left_down && !presentation.separate
                      ? nds_route_stacked_relative_mouse_button(
-@@ -3363,7 +3915,7 @@
+@@ -3363,7 +4295,7 @@
              if (!virtual_stylus_mouse_consumed &&
                  event.type == SDL_MOUSEBUTTONDOWN &&
                  event.button.button == SDL_BUTTON_LEFT &&
@@ -1627,7 +2083,7 @@
                  !(mph_prime_unified_window_focus &&
                    relative_mouse.captured()) &&
                  (presentation.separate
-@@ -3384,7 +3936,7 @@
+@@ -3384,7 +4316,7 @@
              if (!virtual_stylus_mouse_consumed &&
                  event.type == SDL_MOUSEBUTTONUP &&
                  event.button.button == SDL_BUTTON_LEFT &&
@@ -1636,7 +2092,7 @@
                  mouse_down) {
                  mouse_down = false;
                  // A host click can begin and end while the emulation thread is
-@@ -3398,7 +3950,7 @@
+@@ -3398,7 +4330,7 @@
                                           bottom_logical_width);
              }
              if (event.type == SDL_MOUSEMOTION && mouse_down &&
@@ -1645,7 +2101,7 @@
                  set_touch_from_mouse(event.motion.x, event.motion.y, true,
                                       options.screen_layout,
                                       bottom_logical_width);
-@@ -3445,7 +3997,7 @@
+@@ -3445,7 +4377,7 @@
              }
              if (sdl_window_event_is(event, SDL_EVENT_WINDOW_MOUSE_LEAVE) &&
                  mouse_down &&
@@ -1654,7 +2110,7 @@
                  mouse_down = false;
                  if (touch_frames_held < 2)
                      touch_release_pending = true;
-@@ -3482,7 +4034,8 @@
+@@ -3482,7 +4414,8 @@
                      RECOMP_RUNTIME_UI_INPUT_DOWN;
                  const float ax = std::fabs(lx);
                  const float ay = std::fabs(ly);
@@ -1664,7 +2120,7 @@
                      have_stick_input = true;
                      if (ax > ay)
                          stick_input = lx > 0.0f
-@@ -3751,15 +4304,33 @@
+@@ -3751,15 +4684,42 @@
          }
          publish_input_debug();
  
@@ -1680,6 +2136,15 @@
 +        const bool wants_blending = frame_rate == 2 || (frame_rate == 1 && legacy_interpolation);
 +        if (sonic_menu_paused || turbo_active || frame_rate == 0)
 +            sonic_reset_history(presentation);
++        if (!sonic_menu_paused) {
++            const bool was_continuous = continuous_camera.active();
++            continuous_camera.update(camera_supported && g_sonic_pc.continuous_camera &&
++                g_sonic_pc.screen_mode && !presentation.separate && !presentation.gl_top);
++            if (was_continuous != continuous_camera.active()) {
++                sonic_reset_history(presentation);
++                blend_cache.lcd_mask = 0;
++            }
++        }
          const uint64_t phase0 = SDL_GetPerformanceCounter();
 +        SonicDisplayWaitPump display_pump(presentation);
 +        unsigned history_poll = 0;
@@ -1700,7 +2165,7 @@
          // A real DS power-off is an application lifecycle request, not a
          // debuggable terminal halt. Leave before presenting the powered-down
          // black framebuffer; main() performs durable state flushes.
-@@ -3771,7 +4342,7 @@
+@@ -3771,7 +4731,7 @@
          }
          uint64_t frame_emu_ticks = 0;
          {
@@ -1709,9 +2174,28 @@
              phase_emu_ticks += frame_emu_ticks;
              if (frame_emu_ticks > max_emu_ticks) {
                  max_emu_ticks = frame_emu_ticks;
-@@ -3805,6 +4376,44 @@
+@@ -3797,6 +4757,8 @@
+             }
          }
  
++        if (!sonic_menu_paused && title_start_frames && --title_start_frames == 0)
++            publish_keys();
+         if (mouse_down || touch_release_pending)
+             ++touch_frames_held;
+         if (touch_release_pending && touch_frames_held >= 2) {
+@@ -3804,7 +4766,91 @@
+             touch_release_pending = false;
+         }
+ 
++        const bool buffer_4k_audio = kSonicRasterHeights[presentation.pc_raster_preset] >= 2160;
++        if (buffer_4k_audio && audio && audio_started && !turbo_active &&
++            !sonic_menu_paused && !audio_queue_error) {
++            // The samples are ready now. Give them to the device before GL
++            // resolve/readback can block. Keep pacing at the end of the frame.
++            const uint64_t start = SDL_GetPerformanceCounter();
++            drain_audio(audio, audio_queue, false, 0, audio_queue_error);
++            phase_drain_ticks += SDL_GetPerformanceCounter() - start;
++        }
          const uint64_t phase1 = SDL_GetPerformanceCounter();
 +        const uint64_t ready_ns = SDL_GetTicksNS();
 +        if (wants_blending && ready_ns >= next_refresh_probe_ns) {
@@ -1727,8 +2211,45 @@
 +        // The audio queue paces the default mode. In blended mode, use
 +        // presentation deadlines so the intermediate frame is visible for
 +        // roughly half a frame, then maintain audio backpressure separately.
-+        const SonicFrameView view = sonic_frame_view(presentation.separate,
-+            g_sonic_pc.aspect_mode == 1, runtime_menu_open(), nds_gpu2d_presented_main_screen());
++        const int published_lcd = nds_gpu2d_presented_main_screen();
++        SonicFrameView view = sonic_frame_view(presentation.separate,
++            g_sonic_pc.aspect_mode == 1, runtime_menu_open(), published_lcd, ready_ns);
++        if (view.native_options && !was_native_options && runtime_ui && !runtime_menu_open()) {
++            recomp_runtime_ui_open(runtime_ui);
++            finish_runtime_menu_input(false);
++        }
++        was_native_options = view.native_options;
++        if (view.native_options && !presentation.separate && runtime_menu_open())
++            view.focus = 1;
++        if (continuous_camera.active()) view.pan_gameplay = false;
++        nds_gpu2d_set_menu_foreground(view.foreground_layers());
++        if (!presentation.separate && !presentation.gl_top && g_sonic_pc.screen_mode &&
++            (view.focus < 0 || view.boss_panel || view.special_stage_play) && !runtime_menu_open() && !sonic_menu_paused &&
++            !(bus_debug_read8(9, 0x022c4ef0u) & 1u)) {
++            for (int lcd = 0; lcd < 2; ++lcd) {
++                const auto* pixels = nds_gpu2d_framebuffer(lcd);
++                const bool rings = sonic_rings_panel(pixels);
++                if (rings || (view.boss_panel && sonic_boss_panel(pixels))) {
++                    view.panel_lcd = lcd;
++                    view.rings_panel = rings;
++                    view.player = view.player || rings;
++                    view.focus = 1 - lcd;
++                    view.pan_gameplay = false;
++                    break;
++                }
++            }
++        }
++        static const bool predict_switch = [] {
++            const char* value = std::getenv("NDS_SONIC_PREDICT_SWITCH");
++            return value && std::strcmp(value, "1") == 0;
++        }();
++        if (predict_switch && view.pan_gameplay && !presentation.separate &&
++            !presentation.gl_top && !runtime_menu_open() && !sonic_menu_paused &&
++            view.focus >= 0) {
++            sonic_predict_lcd(view, published_lcd);
++        } else if (predict_switch) {
++            sonic_reset_lcd_prediction();
++        }
 +        sonic_present_trace_gameplay = view.player && !sonic_menu_paused;
 +#if defined(NDS_HAVE_SDL3)
 +        const bool buffered_gameplay = frame_rate != 0 && view.player &&
@@ -1754,7 +2275,7 @@
          const uint32_t* const native_top = nds_gpu2d_framebuffer(0);
          const uint32_t* top_pixels = native_top;
          const uint32_t* bottom_pixels = nds_gpu2d_framebuffer(1);
-@@ -3826,27 +4435,52 @@
+@@ -3826,27 +4872,52 @@
          phase_adaptive_ticks +=
              SDL_GetPerformanceCounter() - adaptive_start;
          observe_top_black_bands(native_top, shown_frames);
@@ -1820,7 +2341,7 @@
                  runtime_ui,
                  mph_prime_virtual_stylus || generic_virtual_stylus,
                  mph_virtual_x, mph_virtual_y,
-@@ -3862,39 +4496,50 @@
+@@ -3862,39 +4933,50 @@
              // phase_present_ticks is measured from phase1, which already
              // encloses this block; only the sub-counters need folding in.
              ++synthetic_presents;
@@ -1857,7 +2378,7 @@
 +                mph_prime_virtual_stylus || generic_virtual_stylus,
 +                mph_virtual_x, mph_virtual_y,
 +                savestate_notice.empty() ? nullptr : savestate_notice.c_str(),
-+                history_interval_ns, interpolation_active, blend_secondary);
++                history_interval_ns, interpolation_active, blend_secondary, true);
 +            if (!presentation_ticks.ok) {
 +                compute_failed = true;
 +                running = false;
@@ -1893,7 +2414,7 @@
          }
          phase_present_ticks += SDL_GetPerformanceCounter() - phase1;
          if (audio && audio_started) {
-@@ -3902,6 +4547,7 @@
+@@ -3902,6 +4984,7 @@
              audio_min_queue = std::min(audio_min_queue, queued);
          }
          const uint64_t phase2 = SDL_GetPerformanceCounter();
@@ -1901,12 +2422,15 @@
          // Glide: after the prebuffered start, the pacing allowance decays a
          // fixed step per frame from the prebuffer level down to the steady
          // 63 ms target, shedding the extra startup latency over a couple of
-@@ -3915,13 +4561,24 @@
+@@ -3915,13 +4998,27 @@
          if (turbo_active) {
              discard_spu_output();
          } else {
++            // At 2160p allow two more DS frames of queued audio to absorb
++            // brief GPU stalls without changing the internal raster preset.
 +            const uint32_t queue_limit = audio_pace_floor +
-+                ((interpolation_active || buffered_gameplay) && wall_paced ? blend_audio_headroom : 0u);
++                ((interpolation_active || buffered_gameplay) && wall_paced ? blend_audio_headroom : 0u) +
++                (buffer_4k_audio ? kAudioFrequency / 30 : 0u);
              queued = drain_audio(
 -                audio, audio_queue, audio_started, audio_pace_floor,
 -                audio_queue_error);
@@ -1930,7 +2454,7 @@
          audio_max_queue = std::max(audio_max_queue, queued);
          if (audio && !audio_started && !turbo_active &&
              queued >= audio_start_threshold) {
-@@ -4003,7 +4660,6 @@
+@@ -4003,7 +5100,6 @@
          }
  
          ++shown_frames;
@@ -1938,7 +2462,7 @@
          g_live_stats.frames = shown_frames;
          g_live_stats.emu_ticks = phase_emu_ticks;
          g_live_stats.present_ticks = phase_present_ticks;
-@@ -4013,7 +4669,7 @@
+@@ -4013,7 +5109,7 @@
          g_live_stats.swap_ticks = phase_swap_ticks;
          g_live_stats.drain_ticks = phase_drain_ticks;
          g_live_stats.underruns = current_underruns;
@@ -1947,7 +2471,7 @@
          g_live_stats.synthetic_presents = synthetic_presents;
          g_live_stats.perf_governor_stage = perf_governor.stage;
          g_live_stats.perf_governor_over_frames = perf_governor.over_frames;
-@@ -4045,16 +4701,16 @@
+@@ -4045,16 +5141,16 @@
                            (perf_governor.stage2_held ? " held" : "")
                      : "";
              const std::string top_title = !savestate_notice.empty()
@@ -1968,7 +2492,7 @@
                      governor_text;
                  SDL_SetWindowTitle(presentation.windows[1],
                                     bottom_title.c_str());
-@@ -4083,6 +4739,7 @@
+@@ -4083,6 +5179,7 @@
      g_live_stats.active = 0;
      g_input_debug.active = 0;
      nds_diagnostics_stop_performance_log();
@@ -1976,7 +2500,7 @@
      const double soak_seconds = static_cast<double>(
          SDL_GetPerformanceCounter() - soak_start) /
          static_cast<double>(frequency);
-@@ -4107,6 +4764,13 @@
+@@ -4107,6 +5204,13 @@
          recomp_runtime_ui_destroy(runtime_ui);
          runtime_ui = nullptr;
      }
@@ -1990,7 +2514,7 @@
      destroy_presentation(presentation);
      SDL_Quit();
      std::fprintf(stderr, "[sdl] closed after %llu presented frames\n",
-@@ -4155,10 +4819,11 @@
+@@ -4155,10 +5259,11 @@
          std::fprintf(stderr,
              "[sdl] frame interpolation: mode=%s active=%u refresh=%dHz "
              "min_refresh=%dHz real_presents=%llu synthetic_presents=%llu\n",
@@ -2004,7 +2528,7 @@
              static_cast<unsigned long long>(synthetic_presents));
          nds_profile_report(stderr);
      }
-@@ -4294,7 +4959,8 @@
+@@ -4294,7 +5399,8 @@
  
  bool nds_frontend_debug_touch(uint16_t x, uint16_t y, bool down) {
  #if defined(NDS_HAVE_SDL3) || defined(NDS_HAVE_SDL2)
@@ -2014,7 +2538,7 @@
          return false;
      SDL_Event event{};
      event.type = down ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
-@@ -4306,12 +4972,23 @@
+@@ -4306,12 +5412,23 @@
      event.button.down = down;
  #endif
      event.button.clicks = 1;
@@ -2044,7 +2568,7 @@
      const bool pushed = sdl_push_event(event);
      if (pushed) ++g_input_debug.debug_touch_events;
      else ++g_input_debug.debug_event_errors;
-@@ -4409,3 +5086,58 @@
+@@ -4409,3 +5526,58 @@
      if (after - from > kFrameDigestRing) return 0;
      return copied;
  }
@@ -2125,7 +2649,7 @@
  #include "host_profile.h"
  #include "gpu2d_window.h"
  
-@@ -150,6 +151,14 @@
+@@ -150,6 +151,18 @@
  std::vector<uint32_t> g_hd_top_pixels;
  std::vector<uint32_t> g_hd_below_pixels;
  NdsGpu2dHdFrame g_hd_frame{};
@@ -2136,11 +2660,15 @@
 +    std::array<uint32_t, 192 * 4> scanlines{};
 +};
 +PcRasterLayers g_pc_layers[2];
++// PC menu foreground. Each render job owns one row of the back buffer.
++Frame g_menu_foreground[2];
++std::array<bool, 192> g_menu_foreground_rows[2]{};
++uint8_t g_menu_foreground_layers = 0;
 +bool g_main_displayed_3d[2]{};
  
  uint32_t hd_meta(const Pixel& p, bool effects_enabled) {
      return static_cast<uint32_t>(p.target & 0x3Fu) |
-@@ -165,6 +174,7 @@
+@@ -165,6 +178,7 @@
  bool g_adaptive_hud_anchor = false;
  int g_adaptive_hud_center_width = 64;
  int g_front = 0;
@@ -2148,24 +2676,94 @@
  uint64_t g_render_ns = 0;
  uint64_t g_obj_ns = 0;
  uint64_t g_engine_ns[2] = {};
-@@ -1079,6 +1089,7 @@
+@@ -1079,6 +1093,8 @@
      int y = 0;
      bool engine_active[2]{};
      bool bg0_3d = false;
 +    bool pc_raster = false;
++    uint8_t menu_foreground_layers = 0;
      bool cap = false;
      uint32_t capw = 0;
      uint8_t direct_class = 0;
-@@ -1115,7 +1126,7 @@
+@@ -1095,6 +1111,67 @@
+     uint32_t capture_count = 0;
+ };
+ 
++// Cache only the otherwise invisible rows, using the original text-layer
++// tile decoder and this frame's VRAM and palette. A background may wrap
++// vertically, so require the two LCDs to agree on the intervening pixels
++// instead of assuming that two equal BG control registers imply one map.
++struct SonicCameraGap {
++    static constexpr int max_height = 96;
++    std::array<uint32_t, 256 * max_height> pixels{};
++    int height = 0;
++};
++SonicCameraGap g_sonic_camera_gap[2];
++int g_sonic_camera_gap_frames = 0;
++
++void sonic_capture_camera_gap(const LineJob& job) {
++    static const bool enabled = [] {
++        const char* value = std::getenv("NDS_SONIC_SHARED_CAMERA");
++        return value && value[0] == '1' && value[1] == '\0';
++    }();
++    if (!enabled || job.y != 96) return;
++
++    auto& result = g_sonic_camera_gap[job.buffer];
++    result.height = 0;
++    const int main_screen = static_cast<int>(job.screen[0]);
++    const int previous_screen = g_present_main_route.screen(g_front);
++    if (previous_screen >= 0 && main_screen != previous_screen)
++        g_sonic_camera_gap_frames = 44;
++    if (!g_sonic_camera_gap_frames) return;
++    --g_sonic_camera_gap_frames;
++
++    const int top_engine = main_screen;
++    const int bottom_engine = 1 - top_engine;
++    const Unit& top = job.unit[top_engine];
++    const Unit& bottom = job.unit[bottom_engine];
++    constexpr int bg = 1;
++    if (!job.palette[top_engine] || !job.palette[bottom_engine] ||
++        !job.vram[top_engine] || !job.vram[bottom_engine] ||
++        !(top.dispcnt & 0x200u) || !(bottom.dispcnt & 0x200u) ||
++        top.master_bright != 0 || bottom.master_bright != 0 ||
++        bg_kind(top, bg) != BgKind::Text || bg_kind(bottom, bg) != BgKind::Text ||
++        top.bgcnt[bg] != bottom.bgcnt[bg] || top.bgx[bg] != bottom.bgx[bg])
++        return;
++    const int wrap = top.bgcnt[bg] & 0x8000u ? 512 : 256;
++    const int height = ((bottom.bgy[bg] - top.bgy[bg]) & (wrap - 1)) - 192;
++    if (height <= 0 || height > SonicCameraGap::max_height) return;
++
++    Unit shifted_bottom = bottom;
++    shifted_bottom.bgy[bg] = (bottom.bgy[bg] - height) & (wrap - 1);
++    for (int row = 0; row < height; ++row) {
++        BgLine above{}, below{};
++        decode_bg_line(top, top_engine, bg, 192 + row, job.palette[top_engine],
++                       *job.vram[top_engine], above);
++        decode_bg_line(shifted_bottom, bottom_engine, bg, row, job.palette[bottom_engine],
++                       *job.vram[bottom_engine], below);
++        for (int x = 0; x < 256; ++x) {
++            const uint16_t pixel = above.color[x];
++            if (!(pixel & 0x8000u) || pixel != below.color[x]) return;
++            result.pixels[row * 256 + x] = to_rgb32(rgb6(pixel));
++        }
++    }
++    result.height = height;
++}
++
+ // The set of BG layers this engine decodes on this line. Single source of
+ // truth for the decoders and for the affine-accumulator advance (F4).
+ uint8_t bg_active_mask(const Unit& u, bool bg0_3d) {
+@@ -1115,7 +1192,8 @@
  void compose_line6(int engine, int y, const Unit& u, const uint8_t* palette,
                     const uint8_t* oam, const NdsVramRendererView& vram,
                     const uint32_t* line3d, bool bg0_3d, uint32_t* out,
 -                   LineScratch& sc) {
-+                   LineScratch& sc, PcRasterLayers* layers) {
++                   LineScratch& sc, PcRasterLayers* layers,
++                   uint32_t* foreground_mask, uint8_t foreground_layers) {
      std::array<Pixel,256>& obj = sc.obj;
      std::array<uint8_t,256>& obj_window = sc.obj_window;
      const auto obj_start = profiling() ? std::chrono::steady_clock::now()
-@@ -1161,6 +1172,20 @@
+@@ -1161,6 +1239,20 @@
              push(Pixel{rgb6(static_cast<uint16_t>(c & 0x7FFFu)),
                         l.target, 0, l.prio, l.order, true});
          }
@@ -2186,38 +2784,68 @@
          if (bg0_3d && line3d && (window_mask & 0x01u)) {
              const uint32_t c3 = line3d[x];
              const uint8_t a3 = static_cast<uint8_t>((c3 >> 24) & 0x1Fu);
-@@ -1169,7 +1194,6 @@
+@@ -1169,8 +1261,9 @@
              if (a3)
                  push(Pixel{c3 & 0x003F3F3Fu, 0x01u, 0, prio3d, 1, true, a3});
          }
 -        if (obj[x].valid && (window_mask & 0x10u)) push(obj[x]);
          out[x] = compose(u, top, below, (window_mask & 0x20u) != 0u);
++        if (foreground_mask)
++            foreground_mask[x] = ((top.target & foreground_layers) != 0 || top.alpha5) ? 0xffffffffu : 0u;
      }
  }
-@@ -1327,7 +1351,8 @@
+ 
+@@ -1317,7 +1410,10 @@
+     const bool cap = engine == 0 && job.cap;
+     const bool bg0_3d = engine == 0 && job.bg0_3d;
+ 
+-    if (line_general_path(u, engine, bg0_3d, cap)) {
++    const bool menu = job.menu_foreground_layers && job.screen[engine] == 1 && mode == 1u;
++    uint32_t* const foreground = menu
++        ? g_menu_foreground[job.buffer].data() + y * 256 : nullptr;
++    if (menu || line_general_path(u, engine, bg0_3d, cap)) {
+         // General path: mirror melonDS DrawScanline ordering — composite
+         // (when the display or capture consumes it), display-mode mux,
+         // capture, master brightness on every mode except screen-off.
+@@ -1327,7 +1423,9 @@
              mode == 1u || (cap && !(u.capture & 0x01000000u));
          if (need_comp)
              compose_line6(engine, y, u, palette, oam, vram, line3d,
 -                          bg0_3d, comp6.data(), sc);
 +                          bg0_3d, comp6.data(), sc,
-+                          engine == 0 && job.pc_raster ? &g_pc_layers[job.buffer] : nullptr);
++                          engine == 0 && job.pc_raster ? &g_pc_layers[job.buffer] : nullptr,
++                          foreground, job.menu_foreground_layers);
          const uint32_t mbmode = u.master_bright >> 14;
          const uint32_t mb = std::min<uint32_t>(16, u.master_bright & 0x1Fu);
          auto bright = [&](uint32_t c6) {
-@@ -1634,6 +1659,9 @@
+@@ -1353,6 +1451,10 @@
+             // is not implemented; an unfed FIFO displays black.
+             std::fill_n(dst, 256, to_rgb32(bright(0u)));
+         }
++        if (menu) {
++            for (int x = 0; x < 256; ++x) foreground[x] &= dst[x];
++            g_menu_foreground_rows[job.buffer][y] = true;
++        }
+         if (cap)
+             stage_capture(u, y, capw, need_comp ? comp6.data() : nullptr,
+                           line3d, job);
+@@ -1634,6 +1736,10 @@
      job.y = y;
      job.buffer = static_cast<uint32_t>(g_front ^ 1);
      job.line3d = nullptr;
++    job.menu_foreground_layers = g_menu_foreground_layers;
 +    // Rush can capture its 3D player into OBJ textures, so BG0's 3D flag
 +    // is not a reliable indicator. Follow the main engine's physical LCD.
 +    g_present_main_route.record(job.buffer,g_unit[0].dispcnt,engine_a_on_top);
      job.direct_class = static_cast<uint8_t>(g_direct_frame_class);
      job.direct_extra_bg_mask = g_direct_extra_bg_mask;
      for (int e = 0; e < 2; ++e) {
-@@ -1667,6 +1695,20 @@
+@@ -1667,6 +1773,22 @@
      }
      job.bg0_3d = (job.unit[0].dispcnt & 0x8u) != 0 &&
                   (job.unit[0].dispcnt & 0x100u) != 0;
++
++    sonic_capture_camera_gap(job);
 +
 +    const bool direct_3d = job.engine_active[0] && !line_forceblank(job, 0) &&
 +        job.bg0_3d && ((job.unit[0].dispcnt >> 16) & 3u) == 1u;
@@ -2235,7 +2863,7 @@
  
      // The 3D line and the wide-3D snapshot are pulled here, in scanline order,
      // under exactly the condition the inline render used: GPU3D::GetLine writes
-@@ -2046,7 +2088,10 @@
+@@ -2046,7 +2168,12 @@
  void nds_gpu2d_reset(){
      drain_pool(NDS_GPU2D_FENCE_FRAME);
      g_unit={};
@@ -2243,20 +2871,25 @@
 +    g_main_displayed_3d[0] = g_main_displayed_3d[1] = false;
      g_front = 0;
 +    g_present_main_route={};
++    g_sonic_camera_gap[0].height = g_sonic_camera_gap[1].height = 0;
++    g_sonic_camera_gap_frames = 0;
      g_direct_frame_active = false;
      g_direct_present_frame_active = false;
      g_frame_capture_active = false;
-@@ -2207,6 +2252,9 @@
+@@ -2207,6 +2334,12 @@
          }
      }
      g_front = in.front;
++    for (auto& rows : g_menu_foreground_rows) rows.fill(false);
 +    for (auto& layers : g_pc_layers) layers.scanlines.fill(0);
 +    g_main_displayed_3d[0] = g_main_displayed_3d[1] = false;
 +    g_present_main_route={};
++    g_sonic_camera_gap[0].height = g_sonic_camera_gap[1].height = 0;
++    g_sonic_camera_gap_frames = 0;
      g_frame_capture_active = in.frame_capture_active != 0u;
      g_present_capture_active = in.present_capture_active != 0u;
  
-@@ -2364,7 +2412,32 @@
+@@ -2364,7 +2497,34 @@
  void nds_gpu2d_finish_frame(){
      drain_pool(NDS_GPU2D_FENCE_FRAME);
      g_front ^= 1;
@@ -2264,7 +2897,9 @@
 +    // io.cpp calls start_frame before finish_frame at the wrap. Clear the
 +    // newly reusable back buffer only AFTER publishing the completed one.
 +    g_present_main_route.published(g_front);
++    g_sonic_camera_gap[g_front ^ 1].height = 0;
 +    g_pc_layers[g_front ^ 1].scanlines.fill(0);
++    g_menu_foreground_rows[g_front ^ 1].fill(false);
 +    g_main_displayed_3d[g_front ^ 1] = false;
 +}
 +
@@ -2290,28 +2925,49 @@
  void nds_gpu2d_vblank(){
      drain_pool(NDS_GPU2D_FENCE_FRAME);
      // melonDS Unit::VBlank: the capture enable bit auto-clears at line 192
-@@ -2375,6 +2448,9 @@
-             u.capture_latch = false;
+@@ -2376,6 +2536,25 @@
          }
      }
-+}
+ }
 +int nds_gpu2d_presented_main_screen(){
 +    return g_present_main_route.screen(g_front);
- }
++}
++const uint32_t* nds_gpu2d_sonic_camera_gap(int* height) {
++    const auto& gap = g_sonic_camera_gap[g_front];
++    *height = gap.height;
++    return gap.height ? gap.pixels.data() : nullptr;
++}
++void nds_gpu2d_set_menu_foreground(uint8_t layers) {
++    g_menu_foreground_layers = layers;
++}
++
++const uint32_t* nds_gpu2d_menu_foreground() {
++    drain_pool(NDS_GPU2D_FENCE_PRESENT);
++    const auto& rows = g_menu_foreground_rows[g_front];
++    return std::all_of(rows.begin(), rows.end(), [](bool row) { return row; })
++        ? g_menu_foreground[g_front].data() : nullptr;
++}
++
  const uint32_t* nds_gpu2d_framebuffer(int screen){
      drain_pool(NDS_GPU2D_FENCE_PRESENT);
+     return g_fb[g_front][screen & 1].data();
 --- a/runner/src/gpu2d.h
 +++ b/runner/src/gpu2d.h
-@@ -73,6 +73,8 @@
+@@ -73,6 +73,13 @@
  // StartScanline order.
  void nds_gpu2d_vblank();
  const uint32_t* nds_gpu2d_framebuffer(int screen);
++void nds_gpu2d_set_menu_foreground(uint8_t layers);
++const uint32_t* nds_gpu2d_menu_foreground();
 +// Main engine physical LCD in the published frame; -1 if its output is blank.
 +int nds_gpu2d_presented_main_screen();
++// Host-only rows between the physical LCD cameras, for the experimental
++// single-window transition. The pointer is valid until the next frame.
++const uint32_t* nds_gpu2d_sonic_camera_gap(int* height);
  // Host-only adaptive presentation surface. Returns the native framebuffer
  // with width=256 when no enhanced surface is active for this physical LCD.
  const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width);
-@@ -122,6 +124,14 @@
+@@ -122,6 +129,14 @@
  //
  // The 2D layers stay at native density, which is what the hardware draws;
  // only the 3D layer gains resolution.
@@ -2763,6 +3419,17 @@ diff --git a/runner/src/tier3.cpp b/runner/src/tier3.cpp
              g_runtime_deep_trace &&
 --- a/runner/src/gpu3d.cpp
 +++ b/runner/src/gpu3d.cpp
+@@ -85,8 +85,8 @@
+         gpu.PosMatrixStackPointer > 63 ||
+         gpu.TexMatrixStackPointer < 0 ||
+         gpu.TexMatrixStackPointer > 1 ||
+-        gpu.MatrixMode > 3u || gpu.VertexNum > 4u ||
+-        gpu.VertexNumInPoly > 10u || gpu.ExecParamCount > 32u ||
++        gpu.MatrixMode > 3u ||
++        gpu.VertexNumInPoly >= 4u || gpu.ExecParamCount > 32u ||
+         gpu.ParamCount > 32u || gpu.TotalParams > 32u)
+         return fail("savestate GPU3D command state is invalid");
+     const melonDS::Vertex* expected_vertex =
 @@ -123,6 +123,7 @@
  // shader constants would otherwise permit.
  constexpr uint8_t kMaxInternalScale = 4u;
@@ -2943,7 +3610,7 @@ diff --git a/runner/src/tier3.cpp b/runner/src/tier3.cpp
  #include <cstdio>
  #include <cstdlib>
  #include <cstring>
-@@ -34,6 +35,15 @@
+@@ -34,6 +35,21 @@
  GLuint g_hd_below_texture[2] = {};
  int g_texture_width = 0;
  unsigned g_present_buffer = 0;
@@ -2951,24 +3618,86 @@ diff --git a/runner/src/tier3.cpp b/runner/src/tier3.cpp
 +GLuint g_pc_framebuffer = 0;
 +GLuint g_pc_readback = 0;
 +size_t g_pc_readback_bytes = 0;
++const unsigned char* g_pc_readback_map = nullptr;
++// ARB_buffer_storage tokens are absent in the vendored GL 4.3 headers.
++constexpr GLbitfield kMapPersistentBit = 0x0040;
++constexpr GLbitfield kClientMappedBufferBarrierBit = 0x00004000;
 +NdsComputeWaitPump g_wait_pump = nullptr;
 +void* g_wait_context = nullptr;
 +GLuint g_pc_color = 0;
++bool g_pc_shared = false;
++bool g_pc_shared_logged = false;
 +int g_pc_width = 0;
 +int g_pc_height = 0;
  
  // GL identity, captured once the context is current. Fixed buffers rather
  // than std::string: this is read from the diagnostics sampler, and the
-@@ -188,6 +198,8 @@
+@@ -42,6 +58,54 @@
+ char g_gl_renderer[192] = {};
+ char g_gl_vendor[192] = {};
+ char g_gl_version[192] = {};
++
++void release_pc_readback()
++{
++    if (g_pc_readback) {
++        if (g_pc_readback_map) {
++            glBindBuffer(GL_PIXEL_PACK_BUFFER, g_pc_readback);
++            glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
++            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
++        }
++        glDeleteBuffers(1, &g_pc_readback);
++    }
++    g_pc_readback = 0;
++    g_pc_readback_bytes = 0;
++    g_pc_readback_map = nullptr;
++}
++
++void prepare_pc_readback(size_t bytes)
++{
++    if (g_pc_readback_bytes >= bytes) {
++        glBindBuffer(GL_PIXEL_PACK_BUFFER, g_pc_readback);
++        return;
++    }
++    release_pc_readback();
++    if (SDL_GL_ExtensionSupported("GL_ARB_buffer_storage")) {
++        using BufferStorage = void (APIENTRYP)(GLenum, GLsizeiptr, const void*, GLbitfield);
++        const auto storage = reinterpret_cast<BufferStorage>(SDL_GL_GetProcAddress("glBufferStorage"));
++        if (storage) {
++            constexpr GLbitfield flags = GL_MAP_READ_BIT | kMapPersistentBit;
++            glGenBuffers(1, &g_pc_readback);
++            glBindBuffer(GL_PIXEL_PACK_BUFFER, g_pc_readback);
++            storage(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(bytes), nullptr, flags);
++            if (glGetError() == GL_NO_ERROR) {
++                g_pc_readback_map = static_cast<const unsigned char*>(
++                    glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, bytes, flags));
++                if (glGetError() == GL_NO_ERROR && g_pc_readback_map) {
++                    g_pc_readback_bytes = bytes;
++                    std::fprintf(stderr, "[gpu3d] PC display readback uses persistent mapping\n");
++                    return;
++                }
++            }
++            release_pc_readback();
++        }
++    }
++    glGenBuffers(1, &g_pc_readback);
++    glBindBuffer(GL_PIXEL_PACK_BUFFER, g_pc_readback);
++    glBufferData(GL_PIXEL_PACK_BUFFER, bytes, nullptr, GL_STREAM_READ);
++    g_pc_readback_bytes = glGetError() == GL_NO_ERROR ? bytes : 0;
++}
+ 
+ void copy_gl_string(char* dst, std::size_t cap, GLenum name)
+ {
+@@ -188,6 +252,9 @@
  layout(binding = 5) uniform usampler2D texHdBelow;
  layout(location = 11) uniform uint hdMode;
  layout(location = 12) uniform uint order3d;
 +layout(binding = 6) uniform usampler2D texPcScanlines;
 +layout(location = 13) uniform uint pcLcd;
++layout(location = 14) uniform uint pcForeground;
  in vec2 uv;
  out vec4 outColor;
  
-@@ -279,7 +291,7 @@
+@@ -279,7 +346,7 @@
  
  // Mirrors compose() in gpu2d.cpp exactly, including the 3D layer's forced
  // per-pixel 5-bit blend whenever the pixel behind it is a second target.
@@ -2977,7 +3706,7 @@ diff --git a/runner/src/tier3.cpp b/runner/src/tier3.cpp
  {
      uint target2 = below.target << 8;
      if (top.alpha5 != 0u) {
-@@ -311,6 +323,40 @@
+@@ -311,6 +378,51 @@
  
  void main()
  {
@@ -2986,10 +3715,17 @@ diff --git a/runner/src/tier3.cpp b/runner/src/tier3.cpp
 +        ivec2 dst = ivec2(pos * vec2(256, 192));
 +        uvec4 config = texelFetch(texPcScanlines, ivec2(0, dst.y), 0);
 +        if ((config.z & 3u) != pcLcd) {
-+            outColor = vec4(texelFetch(texFallback, dst, 0)) / 255.0;
++            outColor = pcForeground != 0u ? vec4(0.0) :
++                vec4(texelFetch(texFallback, dst, 0)) / 255.0;
 +            return;
 +        }
 +        uvec2 pixel = texelFetch(texHdTop, dst, 0).xy;
++        // The window disabled BG0 here. The native compositor already
++        // resolved the same 2D layers, so a high-res blend has no work.
++        if ((pixel.y & 64u) == 0u && pcForeground == 0u) {
++            outColor = vec4(texelFetch(texFallback, dst, 0)) / 255.0;
++            return;
++        }
 +        Layer top = unpackLayer(pixel);
 +        Layer below = unpackLayer(texelFetch(texHdBelow, dst, 0).xy);
 +        int scroll = int((config.z >> 8) & 511u);
@@ -3005,6 +3741,10 @@ diff --git a/runner/src/tier3.cpp b/runner/src/tier3.cpp
 +                else if (ahead(l3, below)) { below = l3; }
 +            }
 +        }
++        if (pcForeground != 0u && (top.target & pcForeground) == 0u && top.alpha5 == 0u) {
++            outColor = vec4(0.0);
++            return;
++        }
 +        uvec3 c = composeLayers(top, below, config.x, config.w & 255u,
 +                                (config.w >> 8) & 255u, config.w >> 16);
 +        uint mode = config.y >> 14;
@@ -3018,7 +3758,7 @@ diff --git a/runner/src/tier3.cpp b/runner/src/tier3.cpp
      ivec2 size = textureSize(texFallback, 0);
      ivec2 dst = ivec2(clamp(uv * vec2(size), vec2(0.0),
                              vec2(size) - vec2(1.0)));
-@@ -355,7 +401,7 @@
+@@ -355,7 +467,7 @@
                  else if (ahead(l3, below)) { below = l3; }
              }
          }
@@ -3027,31 +3767,55 @@ diff --git a/runner/src/tier3.cpp b/runner/src/tier3.cpp
          uint bm = masterBright >> 14;
          uint bf = min(masterBright & 31u, 16u);
          if (bm == 1u) c = brighten(c, bf, 0u);
-@@ -488,6 +534,14 @@
+@@ -488,6 +600,14 @@
  
  void stop_presenter()
  {
 +    if (g_pc_scanlines) glDeleteTextures(1, &g_pc_scanlines);
 +    if (g_pc_color) glDeleteTextures(1, &g_pc_color);
 +    if (g_pc_framebuffer) glDeleteFramebuffers(1, &g_pc_framebuffer);
-+    if (g_pc_readback) glDeleteBuffers(1, &g_pc_readback);
-+    g_pc_readback = 0;
-+    g_pc_readback_bytes = 0;
++    release_pc_readback();
 +    g_pc_scanlines = g_pc_color = g_pc_framebuffer = 0;
 +    g_pc_width = g_pc_height = 0;
++    g_pc_shared = false;
++    g_pc_shared_logged = false;
      glDeleteTextures(2, g_hd_below_texture);
      glDeleteTextures(2, g_hd_top_texture);
      glDeleteTextures(2, g_object_texture);
-@@ -547,7 +601,7 @@
+@@ -547,7 +667,7 @@
  }
  }
  
 -bool nds_compute_host_start(SDL_Window* presentation_window)
-+bool nds_compute_host_start(SDL_Window* presentation_window, bool pc_raster)
++bool nds_compute_host_start(SDL_Window* presentation_window, bool pc_raster, void* shared_context)
  {
      const NdsGpu3dRendererPolicy policy = nds_gpu3d_renderer_policy();
      if (policy == NdsGpu3dRendererPolicy::Soft) return true;
-@@ -616,8 +670,8 @@
+@@ -575,7 +695,7 @@
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
+                         SDL_GL_CONTEXT_PROFILE_CORE);
+-    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, presentation_window ? 1 : 0);
++    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, presentation_window || shared_context ? 1 : 0);
+     g_window = presentation_window;
+     g_visible = presentation_window != nullptr;
+     if (!g_window) {
+@@ -590,7 +710,14 @@
+             return fail_or_fallback("OpenGL window creation");
+         }
+     }
++    const bool share = shared_context && SDL_GL_GetCurrentContext() == shared_context &&
++        sdl_ok(SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1));
+     g_context = SDL_GL_CreateContext(g_window);
++    g_pc_shared = g_context && share;
++    if (!g_context && shared_context) {
++        SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
++        g_context = SDL_GL_CreateContext(g_window);
++    }
+     SDL_GL_ResetAttributes();
+     if (!g_context || !sdl_make_current(g_window, g_context)) {
+         std::fprintf(stderr, "[gpu3d] compute GL 4.3 context failed: %s\n",
+@@ -616,8 +743,8 @@
          std::fprintf(stderr, "[gpu3d] compute renderer init failed\n");
          return fail_or_fallback("compute renderer initialization");
      }
@@ -3062,7 +3826,7 @@ diff --git a/runner/src/tier3.cpp b/runner/src/tier3.cpp
          return fail_or_fallback("direct presenter initialization");
      }
      if (g_visible) SDL_GL_SetSwapInterval(0);
-@@ -710,6 +764,7 @@
+@@ -710,6 +837,7 @@
      glActiveTexture(GL_TEXTURE2);
      glBindTexture(GL_TEXTURE_2D, g_fallback_texture[buffer]);
      glUniform1ui(0, direct_frame ? 1u : 0u);
@@ -3070,15 +3834,41 @@ diff --git a/runner/src/tier3.cpp b/runner/src/tier3.cpp
      glUniform1ui(1, static_cast<GLuint>(width));
      glUniform1ui(11, hd_active ? 1u : 0u);
      if (hd_active) {
-@@ -764,6 +819,103 @@
+@@ -764,6 +892,157 @@
      return glGetError() == GL_NO_ERROR;
  }
  
 +bool nds_compute_host_resolve_pc_raster(int lcd, const NdsGpu2dPcRasterFrame& layers,
 +                                       const unsigned int* native_pixels, unsigned int raster,
-+                                       int width, int height, void* pixels, int pitch)
++                                       int width, int height, void* pixels, int pitch, unsigned int foreground,
++                                       unsigned int shared_texture, SDL_Window* texture_window,
++                                       void* texture_context)
 +{
-+    if (!g_present_program || !nds_compute_host_make_current()) return false;
++    if (!g_present_program) return false;
++    GLsync texture_read = nullptr;
++    if (shared_texture) {
++        if (!g_pc_shared ||
++            !sdl_make_current(texture_window, static_cast<SDL_GLContext>(texture_context)))
++            return false;
++        // Texture reads queued by SDL must finish before the compositor writes.
++        texture_read = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++        glFlush();
++        if (!texture_read) return false;
++        if (!nds_compute_host_make_current()) {
++            glDeleteSync(texture_read);
++            return false;
++        }
++        if (!glIsSync(texture_read) || !glIsTexture(shared_texture)) {
++            sdl_make_current(texture_window, static_cast<SDL_GLContext>(texture_context));
++            glDeleteSync(texture_read);
++            g_pc_shared = false;
++            return false;
++        }
++        glWaitSync(texture_read, 0, GL_TIMEOUT_IGNORED);
++        glDeleteSync(texture_read);
++    } else if (!nds_compute_host_make_current()) {
++        return false;
++    }
 +    if (!g_pc_framebuffer) {
 +        glGenFramebuffers(1, &g_pc_framebuffer);
 +        glGenTextures(1, &g_pc_color);
@@ -3094,18 +3884,18 @@ diff --git a/runner/src/tier3.cpp b/runner/src/tier3.cpp
 +        configure_layer_texture(g_hd_below_texture[0], 256);
 +    }
 +    glBindFramebuffer(GL_FRAMEBUFFER, g_pc_framebuffer);
-+    if (g_pc_width != width || g_pc_height != height) {
++    if (!shared_texture && (g_pc_width != width || g_pc_height != height)) {
 +        glBindTexture(GL_TEXTURE_2D, g_pc_color);
 +        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0,
 +                     GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-+                               GL_TEXTURE_2D, g_pc_color, 0);
-+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-+            return false;
-+        }
 +        g_pc_width = width;
 +        g_pc_height = height;
++    }
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
++                           shared_texture ? shared_texture : g_pc_color, 0);
++    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
++        glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        return false;
 +    }
 +
 +    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
@@ -3126,34 +3916,62 @@ diff --git a/runner/src/tier3.cpp b/runner/src/tier3.cpp
 +    glViewport(0, 0, width, height);
 +    glUseProgram(g_present_program);
 +    glUniform1ui(13, static_cast<GLuint>(lcd + 1));
++    glUniform1ui(14, foreground);
 +    glBindVertexArray(g_present_vao);
 +    glDrawArrays(GL_TRIANGLES, 0, 3);
++
++    if (shared_texture) {
++        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
++        glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        glActiveTexture(GL_TEXTURE0);
++        GLsync ready = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++        glFlush();
++        const bool draw_ok = glGetError() == GL_NO_ERROR;
++        if (!ready) return false;
++        if (!sdl_make_current(texture_window, static_cast<SDL_GLContext>(texture_context))) {
++            glDeleteSync(ready);
++            return false;
++        }
++        glWaitSync(ready, 0, GL_TIMEOUT_IGNORED);
++        glDeleteSync(ready);
++        // Rebind the updated object to make the shared contents visible while
++        // preserving the texture binding cached by the SDL renderer.
++        GLint bound = 0;
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
++        glBindTexture(GL_TEXTURE_2D, shared_texture);
++        if (static_cast<GLuint>(bound) != shared_texture)
++            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(bound));
++        if (draw_ok && !g_pc_shared_logged) {
++            std::fprintf(stderr, "[gpu3d] PC display uses shared OpenGL textures\n");
++            g_pc_shared_logged = true;
++        }
++        return draw_ok;
++    }
 +
 +    bool copied = true;
 +    if (g_wait_pump) {
 +        // Stage the transfer first so a due display slot can use its cached
 +        // textures while this copy is still on the GPU.
-+        if (!g_pc_readback) glGenBuffers(1, &g_pc_readback);
-+        glBindBuffer(GL_PIXEL_PACK_BUFFER, g_pc_readback);
 +        const size_t row_bytes = static_cast<size_t>(width) * 4;
 +        const size_t bytes = row_bytes * height;
-+        if (g_pc_readback_bytes < bytes) {
-+            glBufferData(GL_PIXEL_PACK_BUFFER, bytes, nullptr, GL_STREAM_READ);
-+            g_pc_readback_bytes = glGetError() == GL_NO_ERROR ? bytes : 0;
-+        }
++        prepare_pc_readback(bytes);
 +        copied = false;
 +        if (g_pc_readback_bytes >= bytes) {
 +            glReadPixels(0, 0, width, height, GL_BGRA, GL_UNSIGNED_BYTE, nullptr);
++            if (g_pc_readback_map)
++                glMemoryBarrier(kClientMappedBufferBarrierBit);
 +            GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 +            glFlush();
 +            if (fence && nds_compute_host_wait_on_fence(fence)) {
-+                const auto* data = static_cast<const unsigned char*>(
-+                    glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, bytes, GL_MAP_READ_BIT));
++                const auto* data = g_pc_readback_map ? g_pc_readback_map :
++                    static_cast<const unsigned char*>(
++                        glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, bytes, GL_MAP_READ_BIT));
 +                if (data) {
 +                    auto* dst = static_cast<unsigned char*>(pixels);
 +                    for (int y = 0; y < height; ++y)
 +                        std::memcpy(dst + y * pitch, data + y * row_bytes, row_bytes);
-+                    copied = glUnmapBuffer(GL_PIXEL_PACK_BUFFER) == GL_TRUE;
++                    copied = g_pc_readback_map ||
++                        glUnmapBuffer(GL_PIXEL_PACK_BUFFER) == GL_TRUE;
 +                }
 +            }
 +            if (fence) glDeleteSync(fence);
@@ -3174,10 +3992,20 @@ diff --git a/runner/src/tier3.cpp b/runner/src/tier3.cpp
  void nds_compute_host_stop()
  {
      if (!g_active) {
-@@ -780,6 +932,31 @@
-     return g_active;
+@@ -775,9 +1054,39 @@
+     release_host_objects();
  }
  
++bool nds_compute_host_pc_raster_shared()
++{
++    return g_pc_shared;
++}
++
+ bool nds_compute_host_active()
+ {
+     return g_active;
++}
++
 +void nds_compute_host_set_wait_pump(NdsComputeWaitPump pump, void* context)
 +{
 +    g_wait_pump = pump;
@@ -3201,14 +4029,12 @@ diff --git a/runner/src/tier3.cpp b/runner/src/tier3.cpp
 +        } while (Clock::now() < deadline);
 +    }
 +    return status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED;
-+}
-+
+ }
+ 
  NdsGlProc nds_compute_host_gl_proc(const char* name)
- {
-     if (!g_context || !name || !*name) return nullptr;
 --- a/runner/src/melonds_compute/ComputeHost.h
 +++ b/runner/src/melonds_compute/ComputeHost.h
-@@ -4,6 +4,11 @@
+@@ -4,6 +4,14 @@
  
  struct SDL_Window;
  struct NdsGpu2dDirectFrame;
@@ -3216,20 +4042,25 @@ diff --git a/runner/src/tier3.cpp b/runner/src/tier3.cpp
 +
 +bool nds_compute_host_resolve_pc_raster(int lcd, const NdsGpu2dPcRasterFrame& layers,
 +                                       const unsigned int* native_pixels, unsigned int raster,
-+                                       int width, int height, void* pixels, int pitch);
++                                       int width, int height, void* pixels, int pitch, unsigned int foreground,
++                                       unsigned int shared_texture = 0,
++                                       SDL_Window* texture_window = nullptr,
++                                       void* texture_context = nullptr);
  
  struct NdsComputePresentTicks {
      unsigned long long upload = 0;
-@@ -11,7 +16,7 @@
+@@ -11,7 +19,9 @@
      unsigned long long swap = 0;
  };
  
 -bool nds_compute_host_start(SDL_Window* presentation_window = nullptr);
-+bool nds_compute_host_start(SDL_Window* presentation_window = nullptr, bool pc_raster = false);
++bool nds_compute_host_start(SDL_Window* presentation_window = nullptr, bool pc_raster = false,
++                            void* shared_context = nullptr);
++bool nds_compute_host_pc_raster_shared();
  bool nds_compute_host_make_current();
  bool nds_compute_host_has_visible_context();
  bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
-@@ -20,6 +25,9 @@
+@@ -20,6 +30,9 @@
                                    NdsComputePresentTicks* ticks);
  void nds_compute_host_stop();
  bool nds_compute_host_active();
@@ -3564,3 +4395,92 @@ diff --git a/runner/src/tier3.cpp b/runner/src/tier3.cpp
  bool nds_gpu3d_projection_has_perspective() {
      return g_3d_projection_has_perspective;
  }
+--- a/runner/src/bus.cpp
++++ b/runner/src/bus.cpp
+@@ -740,7 +740,8 @@
+     return bus_range_has_write_provenance(addr, 1u);
+ }
+ 
+-bool bus_range_has_write_provenance(uint32_t addr, uint32_t size) {
++static bool bus_check_written_code(uint32_t addr, uint32_t size,
++                                   const uint8_t* expected) {
+     if (size == 0u) return false;
+     uint32_t offset = 0u;
+     while (offset < size) {
+@@ -751,6 +752,9 @@
+         uint8_t* live = resolve(at, chunk);
+         if (!live && nds_vram_range_has_write_provenance(
+                          g_nds_active == NDS_ARM7 ? 7 : 9, at, chunk)) {
++            if (expected && !nds_vram_live_bytes_equal(
++                    g_nds_active == NDS_ARM7 ? 7 : 9, at, expected + offset, chunk))
++                return false;
+             offset += chunk;
+             continue;
+         }
+@@ -762,9 +766,19 @@
+                          written->begin() + written_offset + chunk,
+                          [](uint8_t value) { return value != 0u; }))
+             return false;
++        if (expected && std::memcmp(live, expected + offset, chunk) != 0)
++            return false;
+         offset += chunk;
+     }
+     return true;
++}
++
++bool bus_range_has_write_provenance(uint32_t addr, uint32_t size) {
++    return bus_check_written_code(addr, size, nullptr);
++}
++
++bool bus_written_code_equal(uint32_t addr, const uint8_t* expected, uint32_t size) {
++    return expected && bus_check_written_code(addr, size, expected);
+ }
+ 
+ uint32_t bus_exec_page_generation(uint32_t addr) {
+--- a/runner/src/state.h
++++ b/runner/src/state.h
+@@ -139,6 +139,8 @@
+ bool bus_addr_is_writable_ram(uint32_t addr);
+ bool bus_addr_has_write_provenance(uint32_t addr);
+ bool bus_range_has_write_provenance(uint32_t addr, uint32_t size);
++// Validate materialization and byte identity in a single page walk.
++bool bus_written_code_equal(uint32_t addr, const uint8_t* expected, uint32_t size);
+ uint32_t bus_exec_page_generation(uint32_t addr);
+ // (runtime_note_code_write moved to runtime_arm.h with C linkage — the
+ // inline bus fast path's write side calls it from generated C banks.)
+--- a/runner/src/runtime_arm.cpp
++++ b/runner/src/runtime_arm.cpp
+@@ -381,8 +381,7 @@
+         validation, [](const NdsStaticValidationRange& range) {
+             return range.expected && range.size != 0u &&
+                 uint64_t{range.addr} + range.size <= 0x1'0000'0000ull &&
+-                bus_range_has_write_provenance(range.addr, range.size) &&
+-                bus_live_bytes_equal(range.addr, range.expected, range.size);
++                bus_written_code_equal(range.addr, range.expected, range.size);
+         });
+ }
+ 
+--- a/runner/tests/mem_timing_test.cpp
++++ b/runner/tests/mem_timing_test.cpp
+@@ -379,6 +379,21 @@
+ 
+     check_input_tracking();
+ 
++    // Cross a page boundary so both byte identity and write provenance
++    // must hold on each side of the same validation range.
++    constexpr uint32_t addr = 0x02000fffu;
++    const uint8_t code[] = {0x7a, 0};
++    g_nds_active = NDS_ARM9;
++    bus_write_u8(addr, code[0]);
++    if (bus_written_code_equal(addr, code, sizeof(code)))
++        fail("equal bytes in an unwritten page were accepted");
++    bus_write_u8(addr + 1, code[1]);
++    if (!bus_written_code_equal(addr, code, sizeof(code)))
++        fail("written matching bytes were rejected");
++    bus_write_u8(addr + 1, 1);
++    if (bus_written_code_equal(addr, code, sizeof(code)))
++        fail("written mismatching bytes were accepted");
++
+     // cp15_reset must put the derived state back, not leave the last
+     // config's bitmap behind.
+     cfg_typical();

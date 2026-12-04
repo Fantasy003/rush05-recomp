@@ -1,0 +1,36 @@
+[program]
+name = "arm7_replay_wram"
+id = "arm7_replay_wram"
+cpu = "arm7"
+isa = "armv4t"
+load_address = 0x02380000
+size = 0x26f24
+entry_pc = 0x038005a4
+
+[identity]
+sha1 = "f2d795fb08500539b331b67686efcb7e44dc933a"
+
+[[code_copy]]
+runtime_start = 0x037f8000
+source_start = 0x02380170
+size = 0xfa84
+
+[[entry_point]]
+addr = 0x038005a4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x038005a8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x038005b4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x03800608
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0380077c
+mode = "arm"

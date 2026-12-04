@@ -53,7 +53,7 @@ constexpr const char* kSonicMenuEnglishActions[kSonicMenuActionCount] = {
 constexpr const char* kSonicMenuSpanishActions[kSonicMenuActionCount] = {
     "Arriba", "Abajo", "Izquierda", "Derecha", "Aceptar", "Atras"
 };
-const char* const kSonicViews[] = {"NDS", "Focus"};
+const char* kSonicViews[] = {"NDS", "Single Screen"};
 const char* kSonicAspectModes[2]{};
 const char* const kSonicFrameRates[] = {"30 FPS", "60 FPS", "120 FPS"};
 const char* kSonicWindows[3]{};
@@ -139,7 +139,8 @@ std::vector<RecompRuntimeUiItem> sonic_build_menu_items() {
     std::snprintf(g_sonic_text_help, sizeof(g_sonic_text_help), "%s",
         sonic_text("Enter saves. Esc cancels.","Enter guarda. Esc cancela."));
     kSonicAspectModes[0] = "Original";
-    kSonicAspectModes[1] = sonic_text("Fit-to-Screen","Llenar pantalla");
+    kSonicAspectModes[1] = sonic_text("Widescreen","Pantalla ancha");
+    kSonicViews[1] = sonic_text("Single Screen","Una pantalla");
     kSonicWindows[0] = sonic_text("Windowed","Ventana");
     kSonicWindows[1] = sonic_text("Fullscreen","Pantalla completa");
     kSonicWindows[2] = sonic_text("Borderless","Sin bordes");
@@ -212,6 +213,14 @@ std::vector<RecompRuntimeUiItem> sonic_build_menu_items() {
            sonic_text("Changes the menu immediately.","Cambia el menu en el momento."), kSonicLanguages);
     choice("sonic.game_language", Languages, sonic_text("Game","Juego"),
            sonic_text("Applies when the game next starts.","Se aplica al volver a abrir el juego."), kSonicLanguages);
+    choice("sonic.continuous_camera", Gameplay,
+           sonic_text("Continuous camera","Camara continua"),
+           sonic_text("Experimental. Single Screen in normal acts.",
+                      "Experimental. Una pantalla en actos normales."),
+           kSonicOffOnChoices);
+    choice("sonic.performance_governor", Gameplay,
+           sonic_text("Performance Governor","Ajuste automatico de rendimiento"),
+           sonic_text("Applies next launch.","Se aplica al reabrir."), kSonicOffOnChoices);
     choice("sonic.trick_button_jumps", Gameplay, sonic_text("Jump with Trick","Saltar con Truco"),
            sonic_text("Off uses only Jump to start a jump.","No: solo Saltar inicia el salto."),
            kSonicOffOnChoices);
@@ -245,7 +254,9 @@ int* sonic_menu_preference(const char* key) {
     if (std::strcmp(key,"sonic.frame_rate")==0) return &g_sonic_pc.frame_rate;
     if (std::strcmp(key,"sonic.dual_monitors")==0) return &g_sonic_pc.dual_monitors;
     if (std::strcmp(key,"sonic.dual_monitors_inverted")==0) return &g_sonic_pc.dual_monitors_inverted;
+    if (std::strcmp(key,"sonic.performance_governor")==0) return &g_sonic_pc.performance_governor;
     if (std::strcmp(key,"sonic.trick_button_jumps")==0) return &g_sonic_pc.trick_button_jumps;
+    if (std::strcmp(key,"sonic.continuous_camera")==0) return &g_sonic_pc.continuous_camera;
     if (std::strcmp(key,"sonic.battle_role")==0) return &g_sonic_pc.battle_role;
     return nullptr;
 }
@@ -274,7 +285,9 @@ int runtime_menu_set_value(void* context,const RecompRuntimeUiItem* item,int val
         return 1;
     }
     *preference = value;
-    if (preference == &g_sonic_pc.trick_button_jumps ||
+    if (preference == &g_sonic_pc.performance_governor ||
+        preference == &g_sonic_pc.trick_button_jumps ||
+        preference == &g_sonic_pc.continuous_camera ||
         preference == &g_sonic_pc.dual_monitors_inverted) return 1;
     if (preference == &g_sonic_pc.dual_monitors) {
         state->dual_monitors_changed = true;

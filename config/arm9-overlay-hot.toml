@@ -1,0 +1,1173 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Hot interpreter entries matched to ROM bytes during a gameplay capture.
+[program]
+name = "Sonic Rush arm9-overlay-hot"
+id = "sonic_arm9_overlay_hot"
+cpu = "arm9"
+isa = "armv5te"
+load_address = 0x022C5C80
+size = 0xA3E40
+entry_pc = 0x022FAF48
+
+[identity]
+sha1 = "c47c076e88f8b777a39e740fd7c935d3cdb93fa9"
+
+[[entry_point]]
+addr = 0x022FAF48
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB23C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB24C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB250
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB25C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB260
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB270
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB274
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB278
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB27C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB2B8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB2BC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB2C0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB2C4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB2C8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB2CC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB2D8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB2DC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB2E0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB2E4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB2E8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB9C8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB9E8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FB9F8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FBA44
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FBA50
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FBB10
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FBB20
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FBB30
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDC3C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDC40
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDC50
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDC7C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDC9C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDCB0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDCC0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDCD8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDCE0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDCE8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDCEC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDD2C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDD44
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDD48
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDD50
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDD68
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDD9C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDDC4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDDCC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDE30
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDE4C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FDEF0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE29C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE2D8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE304
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE314
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE350
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE358
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE35C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE360
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE364
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE368
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE36C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE370
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE3DC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE3E4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE3F0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE400
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE404
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE408
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE414
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE418
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE41C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE420
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE424
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE46C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE4D8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE4DC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE4E8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE5EC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE5F0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE5F4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE5F8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE5FC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE600
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE60C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE610
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE614
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE644
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE648
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE670
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE674
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE67C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE680
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE694
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE69C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE6A0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE6BC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE6C0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE6C4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE6C8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE6D0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE6D4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE6D8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE6DC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE6E0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE704
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE718
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE738
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE73C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE740
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE758
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE75C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE760
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE764
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE768
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE76C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE774
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE780
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE784
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE788
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE78C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE7A4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE7A8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE7B4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE7E8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x022FE7F8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x023036B8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x023078F4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230A04C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230A07C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230A688
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230A6C0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230A6CC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230A6FC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230A744
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230A754
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230D804
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230D810
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230D814
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230D81C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230D820
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230D82C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230D830
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230D834
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230D838
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230D848
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230D84C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230D854
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230D85C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230D860
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230DDAC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230DDB4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230F7B0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230F7BC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230F7C4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230F7EC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230F7F4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230F7F8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230F808
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230F80C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230F824
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230FA20
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230FA74
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230FAAC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230FAB8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230FAE8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230FBA4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230FC74
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230FDD0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0230FDF8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02313948
+mode = "arm"
+
+[[entry_point]]
+addr = 0x023144F0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x023144F8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02314690
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02314758
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02316A1C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02316B5C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02316B74
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02316BA0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02316BD8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02316BE4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02316C14
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02316C48
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02316C90
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02316CB0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321C5C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321C74
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321C78
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321C80
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321C84
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321C9C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321CAC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321CB0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321DA4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321DDC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321DE8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321E18
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321E2C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321E48
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321E58
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321E94
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321EA0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321EAC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321EBC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321F18
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321F54
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321F60
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321F8C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321FAC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321FBC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321FD0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321FE8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02321FF4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322000
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322970
+mode = "arm"
+
+[[entry_point]]
+addr = 0x023229A8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x023229B4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x023229E4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x023229F8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322A50
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322ACC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322B38
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322B70
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322B7C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322BAC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322BC0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322BDC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322BEC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322C28
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322C44
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322C54
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322C60
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322C6C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322C80
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322C90
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322C9C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02322CA8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325E60
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325E84
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325E98
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325EA4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325EB4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325EBC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325ED4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325EE8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325F38
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325F48
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325F5C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325F68
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325F6C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325F74
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325F78
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325F94
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325FA8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325FBC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325FD0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325FE4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325FF0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02325FFC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02326008
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02326050
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02326060
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02326090
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02326104
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02326110
+mode = "arm"
+
+[[entry_point]]
+addr = 0x023261D0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x023261DC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02326258
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02326268
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0232627C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02326284
+mode = "arm"
+
+[[entry_point]]
+addr = 0x023262B0
+mode = "arm"
+
+[[entry_point]]
+addr = 0x023262BC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x023262DC
+mode = "arm"
+
+[[entry_point]]
+addr = 0x023262E8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02326308
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02326314
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02326320
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02326338
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0232635C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x02342744
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0234A378
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0234A37C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0235A9B4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0235AD8C
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0235ADC8
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0235ADD4
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0235AE00
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0235AE34
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0235AE64
+mode = "arm"

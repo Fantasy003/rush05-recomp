@@ -22,7 +22,9 @@ struct SonicPcPreferences {
     int frame_rate = 1;    // 0 = 30, 1 = native (~60), 2 = blended up to ~120
     int dual_monitors = 0;
     int dual_monitors_inverted = 0;
+    int performance_governor = 1;
     int trick_button_jumps = 1;
+    int continuous_camera = 0;
     int battle_role = 0;   // 0 offline, 1 host, 2 join
     std::string battle_local_ip;
     std::string battle_peer_ip;

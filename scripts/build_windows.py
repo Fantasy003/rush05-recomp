@@ -86,25 +86,49 @@ def extract_cpu_inputs(rom, nds, images):
         (images / f"freebios{cpu}.bin").write_bytes(bytes(int(value, 16) for value in values))
 
 
-def extract_arm9_overlay_zero(rom, output):
-    # The supported ROM stores overlay 0 uncompressed in its NitroFS FAT.
+def extract_arm9_overlay(rom, output, wanted_id):
+    # The supported ROM stores both ARM9 overlays uncompressed in its NitroFS FAT.
     fat_offset, fat_size, table_offset, table_size = struct.unpack_from("<4I", rom, 0x48)
     if (fat_offset + fat_size > len(rom) or table_offset + table_size > len(rom)
             or table_size % 32):
         raise ValueError("ARM9 overlay table or FAT is out of range")
     records = struct.iter_unpack("<8I", memoryview(rom)[table_offset:table_offset + table_size])
     for overlay_id, _, size, _, _, _, file_id, flags in records:
-        if overlay_id != 0:
+        if overlay_id != wanted_id:
             continue
         fat_entry = file_id * 8
         if fat_entry + 8 > fat_size or flags & 0x01000000:
-            raise ValueError("Expected an uncompressed ARM9 overlay 0")
+            raise ValueError(f"Expected an uncompressed ARM9 overlay {wanted_id}")
         start, end = struct.unpack_from("<2I", rom, fat_offset + fat_entry)
         if end > len(rom) or end - start != size:
-            raise ValueError("ARM9 overlay 0 payload is out of range")
+            raise ValueError(f"ARM9 overlay {wanted_id} payload is out of range")
         output.write_bytes(rom[start:end])
         return
-    raise ValueError("ARM9 overlay 0 is missing")
+    raise ValueError(f"ARM9 overlay {wanted_id} is missing")
+
+
+def filter_hot_dispatch(dispatch, prior_dispatches):
+    # A supplemental bank should fill gaps without taking over existing
+    # addresses, even if its function's validated span is longer.
+    row = re.compile(r"^ *\{(0x[0-9A-Fa-f]+u, [01]u),", re.M)
+    owned = set()
+    for path in prior_dispatches:
+        owned.update(row.findall(path.read_text(encoding="utf-8")))
+    count = 0
+    source = dispatch.read_text(encoding="utf-8")
+    kept = []
+    for line in source.splitlines(keepends=True):
+        entry = row.match(line)
+        if entry:
+            if entry[1] in owned:
+                continue
+            count += 1
+        kept.append(line)
+    length = re.compile(r"(const unsigned g_dispatch_\w+_len = )\d+u;")
+    updated, matches = length.subn(lambda m: f"{m[1]}{count}u;", "".join(kept))
+    if not count or matches != 1:
+        raise ValueError(f"Could not filter supplemental dispatch rows in {dispatch.name}")
+    dispatch.write_text(updated, encoding="utf-8", newline="\n")
 
 
 def patch_recompiled_ground_jump_checks(title_banks):
@@ -112,23 +136,35 @@ def patch_recompiled_ground_jump_checks(title_banks):
     # the same mask before the generated code updates the guest flags.
     header = (PROJECT / "src/sonic_jump_input.h").read_text(encoding="utf-8")
     addresses = re.findall(r"case 0x([0-9a-fA-F]{8})u:", header)
-    for body in sorted(title_banks.glob("sonic_arm9_*_[0-9][0-9].c")):
+    if not addresses:
+        raise ValueError("Ground jump filter has no ROM instruction addresses")
+    matched = 0
+    for body in sorted(title_banks.glob("*_[0-9][0-9].c")):
+        if "arm9" not in body.stem.split("_"):
+            continue
         source = body.read_text(encoding="utf-8")
         updated = source
         for address in addresses:
             pc = address.upper()
-            if f"/* {pc}  {address.lower()} A ands r0,r0,#0x3 */" not in source:
+            marker = f"/* {pc}  {address.lower()} A ands r0,r0,#0x3 */"
+            occurrences = source.count(marker)
+            if not occurrences:
                 continue
             instruction = f"_r_{pc} = _rn_{pc} & 0x00000003u;"
-            if instruction not in updated:
+            masked = f"_r_{pc} = _rn_{pc} & sonic_ground_jump_button_mask();"
+            original_count = updated.count(instruction)
+            rewritten_count = updated.count(masked)
+            if original_count + rewritten_count != occurrences:
                 raise ValueError(f"Unexpected ground jump code emitted at {pc} in {body.name}")
-            updated = updated.replace(
-                instruction, f"_r_{pc} = _rn_{pc} & sonic_ground_jump_button_mask();")
+            matched += occurrences
+            updated = updated.replace(instruction, masked)
         if updated != source:
-            updated = updated.replace(
-                '#include "runtime_arm.h"\n',
-                '#include "runtime_arm.h"\nextern uint32_t sonic_ground_jump_button_mask(void);\n', 1)
+            if "extern uint32_t sonic_ground_jump_button_mask(void);" not in updated:
+                updated = updated.replace(
+                    '#include "runtime_arm.h"\n',
+                    '#include "runtime_arm.h"\nextern uint32_t sonic_ground_jump_button_mask(void);\n', 1)
             body.write_text(updated, encoding="utf-8", newline="\n")
+    return matched
 
 
 def build(options):
@@ -178,7 +214,11 @@ def build(options):
     images.mkdir()
     extract_cpu_inputs(rom, nds, images)
     if options.experimental_arm9_coverage:
-        extract_arm9_overlay_zero(rom, images / "arm9-overlay0.bin")
+        extract_arm9_overlay(rom, images / "arm9-overlay0.bin", 0)
+        extract_arm9_overlay(rom, images / "arm9-overlay1.bin", 1)
+        # This bank covers the fixed subrange observed in the Water Palace trace.
+        overlay0 = (images / "arm9-overlay0.bin").read_bytes()
+        (images / "arm9-water-palace.bin").write_bytes(overlay0[0x3A380:0x9A380])
     del rom
 
     cmake_options = [
@@ -222,19 +262,44 @@ def build(options):
             f'const NdsDispatchEntry g_dispatch_arm{cpu}_bios[1] = {{ {{0}} }};\n'
             f'const unsigned g_dispatch_arm{cpu}_bios_len = 0;\n', encoding="utf-8")
 
+    checked_banks = []
+    if options.experimental_arm7_coverage:
+        checked_banks.append(("arm7-wram-hot", "arm7.bin", 4))
+        checked_banks.append(("arm7-replay-wram", "arm7.bin", 4))
+        checked_banks.append(("arm7-boss-wram", "arm7.bin", 4))
     if options.experimental_arm9_coverage:
-        # Keep existing main-bank entries ahead of overlapping checked entries.
-        (title_banks / "registration-order.txt").write_text("sonic_arm9_main\n", encoding="utf-8")
-        for region, image, shards in (("main", "arm9.bin", 4), ("overlay", "arm9-overlay0.bin", 8)):
-            bank = f"sonic_arm9_{region}_coverage"
-            run(str(recompile), "--config", str(PROJECT / "config" / f"arm9-{region}-coverage.toml"),
-                "--bin", str(images / image), "--out", str(title_banks), "--bank", bank,
-                "--shards", str(shards), "--validate-live-bytes",
-                extra_env={"NDSRECOMP_NO_RELOC_SCAN": "1"})
-            if not (title_banks / f"{bank}_dispatch.c").is_file():
-                raise ValueError(f"Recompiler failed to produce {bank}")
+        checked_banks.extend((
+            ("arm9-main-coverage", "arm9.bin", 4),
+            ("arm9-overlay-coverage", "arm9-overlay0.bin", 8),
+            ("arm9-overlay-hot", "arm9-overlay0.bin", 4),
+            ("arm9-water-palace", "arm9-water-palace.bin", 8),
+            ("arm9-replay-main", "arm9.bin", 4),
+            ("arm9-replay-overlay0", "arm9-overlay0.bin", 4),
+            ("arm9-replay-overlay1", "arm9-overlay1.bin", 8),
+            ("arm9-boss-hit", "arm9-overlay0.bin", 4),
+        ))
+    registration = ["sonic_arm9_main", "sonic_arm7_main"]
+    registration += [f"sonic_{config.replace('-', '_')}" for config, _, _ in checked_banks]
+    (title_banks / "registration-order.txt").write_text(
+        "\n".join(registration) + "\n", encoding="utf-8")
+    for config, image, shards in checked_banks:
+        bank = f"sonic_{config.replace('-', '_')}"
+        run(str(recompile), "--config", str(PROJECT / "config" / f"{config}.toml"),
+            "--bin", str(images / image), "--out", str(title_banks), "--bank", bank,
+            "--shards", str(shards), "--validate-live-bytes",
+            extra_env={"NDSRECOMP_NO_RELOC_SCAN": "1"})
+        dispatch = title_banks / f"{bank}_dispatch.c"
+        if not dispatch.is_file():
+            raise ValueError(f"Recompiler failed to produce {bank}")
+        if config.endswith("-hot"):
+            cpu_prefix = bank.split("_", 2)[1]
+            filter_hot_dispatch(dispatch, (path for path in
+                title_banks.glob(f"sonic_{cpu_prefix}_*_dispatch.c") if path != dispatch))
 
-    patch_recompiled_ground_jump_checks(title_banks)
+    patched_jump_checks = patch_recompiled_ground_jump_checks(title_banks)
+    if options.experimental_arm9_coverage and not patched_jump_checks:
+        raise ValueError("ARM9 overlay banks contain no patched ground jump checks")
+    print(f"Ground jump checks using PC Settings: {patched_jump_checks}", flush=True)
 
     runner_build = workspace / "runner-build"
     run(str(cmake), "-S", str(nds / "runner"), "-B", str(runner_build), *cmake_options,

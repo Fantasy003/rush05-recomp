@@ -1,0 +1,64 @@
+[program]
+name = "arm7_boss_wram"
+id = "arm7_boss_wram"
+cpu = "arm7"
+isa = "armv4t"
+load_address = 0x02380000
+size = 0x26f24
+entry_pc = 0x03807260
+
+[identity]
+sha1 = "f2d795fb08500539b331b67686efcb7e44dc933a"
+
+[[code_copy]]
+runtime_start = 0x037f8000
+source_start = 0x02380170
+size = 0xfa84
+
+[[entry_point]]
+addr = 0x03807260
+mode = "arm"
+
+[[entry_point]]
+addr = 0x03807264
+mode = "arm"
+
+[[entry_point]]
+addr = 0x03807268
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0380726c
+mode = "arm"
+
+[[entry_point]]
+addr = 0x03807270
+mode = "arm"
+
+[[entry_point]]
+addr = 0x03807274
+mode = "arm"
+
+[[entry_point]]
+addr = 0x03807278
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0380727c
+mode = "arm"
+
+[[entry_point]]
+addr = 0x03807280
+mode = "arm"
+
+[[entry_point]]
+addr = 0x03807284
+mode = "arm"
+
+[[entry_point]]
+addr = 0x03807288
+mode = "arm"
+
+[[entry_point]]
+addr = 0x0380728c
+mode = "arm"
