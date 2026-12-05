@@ -15,7 +15,7 @@ struct SonicPcPreferences {
     int resolution = 0;
     int internal_resolution = 0;
     int filter = 0;
-    int border = 1;        // 0 original (dark grey), 1 black, 2 graphite frame
+    int border = 0;        // 0 original, 1 black, 2 graphite frame
     int menu_language = 1; // 0 English, 1 Spanish
     int game_language = 0;
     int aspect_mode = 0;   // 0 stacked, 1 choose layout to fit the display

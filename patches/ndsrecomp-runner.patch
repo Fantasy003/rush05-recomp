@@ -926,7 +926,7 @@
 +    auto* renderer = p.renderers[window];
 +    const auto& history = p.history[window];
 +    const SDL_Rect rect{0, 0, history.geometry[2], history.geometry[3]};
-+    const uint8_t background = g_sonic_pc.border == 1 ? 0 : 20;
++    const uint8_t background = g_sonic_pc.border == 2 ? 20 : 0;
 +    SDL_SetRenderDrawColor(renderer, background, background, background, 255);
 +    SDL_RenderClear(renderer);
 +#if defined(NDS_HAVE_SDL3)
@@ -1360,7 +1360,7 @@
 +                sonic_sample_motion(regions[1], layout.lcd[1], bottom_pixels, bottom_width);
 +            }
 +        }
-+        const uint8_t background = g_sonic_pc.border == 1 ? 0 : 20;
++        const uint8_t background = g_sonic_pc.border == 2 ? 20 : 0;
 +        SDL_SetRenderDrawColor(renderer, background, background, background, 255);
          SDL_RenderClear(renderer);
 -        const SDL_Rect top_rect{
@@ -1569,7 +1569,7 @@
 +            sonic_sample_motion(history.motion[history.write][0], layout.lcd[lcd],
 +                                lcd_pixels[lcd], lcd_widths[lcd]);
 +        }
-+        const uint8_t background = lcd < 0 || g_sonic_pc.border == 1 ? 0 : 20;
++        const uint8_t background = lcd < 0 || g_sonic_pc.border != 2 ? 0 : 20;
 +        SDL_SetRenderDrawColor(renderer, background, background, background, 255);
 +#if defined(NDS_HAVE_SDL3)
 +        const bool cleared = SDL_RenderClear(renderer);
