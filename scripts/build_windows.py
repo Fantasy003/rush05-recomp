@@ -167,6 +167,136 @@ def patch_recompiled_ground_jump_checks(title_banks):
     return matched
 
 
+
+def patch_recompiled_camera_scales(title_banks):
+    # Keep the native global scale for 3D and screen-space sprites. Change the
+    # operands that control world-space 2D placement and object visibility.
+    sites = {
+        "02068E68": ("", 4, 4, "", "nds_sonic_object_cull_scale", 0),
+        "02068E88": ("", 4, 4, ",#0x2", "nds_sonic_object_cull_scale", 1),
+        "0206BAD0": ("", 0, 1, "", "nds_sonic_world_sprite_scale", 0),
+        "0206BAD4": ("", 1, 1, ",#0x2", "nds_sonic_world_sprite_scale", 1),
+        "0206BB2C": ("", 0, 0, "", "nds_sonic_world_sprite_scale", 0),
+        "0206BB40": ("", 2, 0, ",#0x2", "nds_sonic_world_sprite_scale", 1),
+        "0206BB64": ("ne", 0, 0, ",#0x2", "nds_sonic_world_sprite_scale", 1),
+    }
+    patched = 0
+    for body in sorted(title_banks.glob("*_[0-9][0-9].c")):
+        if "arm9" not in body.stem.split("_"):
+            continue
+        source = body.read_text(encoding="utf-8")
+        updated = source
+        for pc, (cond, dest, base, offset, hook, axis) in sites.items():
+            marker = f"/* {pc}  {pc.lower()} A ldrsh{cond} r{dest},[r{base}{offset}] */"
+            occurrences = source.count(marker)
+            if not occurrences:
+                continue
+            native = f"g_cpu.R[{dest}] = _v_{pc};"
+            flags = ", g_cpu.R[6]" if hook == "nds_sonic_world_sprite_scale" else ""
+            corrected = (f"g_cpu.R[{dest}] = _base_{pc} == 0x0207CF80u ? "
+                         f"(uint32_t)(int32_t)(int16_t){hook}"
+                         f"({axis}u, (uint16_t)_v_{pc}{flags}) : _v_{pc};")
+            if source.count(native) + source.count(corrected) != occurrences:
+                raise ValueError(f"Unexpected camera scale load at {pc} in {body.name}")
+            if native in updated:
+                declaration = f"extern uint16_t {hook}(unsigned, uint16_t"
+                declaration += ", uint32_t);" if flags else ");"
+                if declaration not in updated:
+                    updated = updated.replace('#include "runtime_arm.h"\n',
+                        f'#include "runtime_arm.h"\n{declaration}\n', 1)
+                updated = updated.replace(native, corrected)
+            patched += occurrences
+        if updated != source:
+            body.write_text(updated, encoding="utf-8", newline="\n")
+    return patched
+
+
+def patch_recompiled_camera_origin_hooks(title_banks):
+    # The stage overlay has both statically recompiled and interpreted entries.
+    # Install the same camera phase hooks at the verified ARM sites.
+    sites = {
+        "0206A5EC": ("ldr r1,[r15,#0x3f4]", "nds_sonic_prepare_segment_sprite", (10, 9), None),
+        "02334DCC": ("cmps r0,#0x0", "nds_sonic_piston_scan_flags", (0, 6), 0),
+        "02339DD4": ("stm r13!,{r4,r14}", "nds_sonic_begin_native_camera", (), None),
+        "02339E5C": ("bl 0x023425d0", "nds_sonic_center_camera", (), None),
+        "02339EA4": ("bl 0x0233b684", "nds_sonic_latch_render_origin", (), None),
+        "02343DEC": ("bl 0x02345aa8", "nds_sonic_begin_native_camera", (), None),
+        "02343DF8": ("ldr r1,[r4,#0x58]", "nds_sonic_restore_render_origin", (), None),
+    }
+    count = 0
+    for body in sorted(title_banks.glob("*_[0-9][0-9].c")):
+        if "arm9" not in body.stem.split("_"):
+            continue
+        source = body.read_text(encoding="utf-8")
+        updated = source
+        for pc, (instruction, hook, registers, dest) in sites.items():
+            arguments = ", ".join(f"g_cpu.R[{reg}]" for reg in registers)
+            types = ", ".join("uint32_t" for _ in registers) or "void"
+            assignment = f"g_cpu.R[{dest}] = " if dest is not None else ""
+            result = "uint32_t" if dest is not None else "void"
+            found = False
+            for printed_pc in sorted({pc.lower(), pc}):
+                marker = f"/* {pc}  {printed_pc} A {instruction} */"
+                occurrences = source.count(marker)
+                if not occurrences:
+                    continue
+                entry = (f"{marker}\n    g_cpu.R[15] = 0x{pc}u;\n"
+                         "    if (runtime_should_yield()) return;\n")
+                injected = f"{entry}    {assignment}{hook}({arguments});\n"
+                if updated.count(entry) != occurrences:
+                    raise ValueError(f"Unexpected camera hook site at {pc} in {body.name}")
+                updated = updated.replace(injected, entry).replace(entry, injected)
+                count += occurrences
+                found = True
+            declaration = f"extern {result} {hook}({types});"
+            if found and declaration not in updated:
+                updated = updated.replace('#include "runtime_arm.h"\n',
+                    f'#include "runtime_arm.h"\n{declaration}\n', 1)
+        if updated != source:
+            body.write_text(updated, encoding="utf-8", newline="\n")
+    return count
+
+
+def patch_recompiled_gimmick_culling(title_banks):
+    sites = {
+        "02032924": ("add r1,r13,#0x50", 1, "_r_", "nds_sonic_piston_tile_position_matrix",
+                     "{value}, g_cpu.R[6], g_cpu.R[10]", "uint32_t, unsigned, uint32_t"),
+        "0206C420": ("ldrsh r0,[r5,#0x50]", 0, "_v_", "nds_sonic_piston_cull_extent",
+                     "0u, {value}, g_cpu.R[5]", "unsigned, uint32_t, uint32_t"),
+        "0206C428": ("ldrsh r0,[r5,#0x52]", 0, "_v_", "nds_sonic_piston_cull_extent",
+                     "1u, {value}, g_cpu.R[5]", "unsigned, uint32_t, uint32_t"),
+        "02323004": ("add r2,r12,#0x120", 2, "_r_", "nds_sonic_segment_cull_limit",
+                     "0u, {value}", "unsigned, uint32_t"),
+        "0232302C": ("add r1,r3,#0xe0", 1, "_r_", "nds_sonic_segment_cull_limit",
+                     "1u, {value}", "unsigned, uint32_t"),
+    }
+    patched = 0
+    for body in sorted(title_banks.glob("*_[0-9][0-9].c")):
+        if "arm9" not in body.stem.split("_"):
+            continue
+        source = body.read_text(encoding="utf-8")
+        updated = source
+        for pc, (instruction, dest, prefix, hook, args, types) in sites.items():
+            occurrences = sum(source.count(f"/* {pc}  {printed_pc} A {instruction} */")
+                              for printed_pc in {pc.lower(), pc})
+            if not occurrences:
+                continue
+            operand = f"{prefix}{pc}"
+            native = f"g_cpu.R[{dest}] = {operand};"
+            widened = f"g_cpu.R[{dest}] = {hook}({args.format(value=operand)});"
+            if source.count(native) + source.count(widened) != occurrences:
+                raise ValueError(f"Unexpected segment visibility test at {pc} in {body.name}")
+            updated = updated.replace(native, widened)
+            declaration = f"extern uint32_t {hook}({types});"
+            if declaration not in updated:
+                updated = updated.replace('#include "runtime_arm.h"\n',
+                    f'#include "runtime_arm.h"\n{declaration}\n', 1)
+            patched += occurrences
+        if updated != source:
+            body.write_text(updated, encoding="utf-8", newline="\n")
+    return patched
+
+
 def build(options):
     if os.name != "nt":
         raise ValueError("This build script targets Windows x64")
@@ -300,6 +430,12 @@ def build(options):
     if options.experimental_arm9_coverage and not patched_jump_checks:
         raise ValueError("ARM9 overlay banks contain no patched ground jump checks")
     print(f"Ground jump checks using PC Settings: {patched_jump_checks}", flush=True)
+    patched_scales = patch_recompiled_camera_scales(title_banks)
+    print(f"Camera scale loads using the PC viewport: {patched_scales}", flush=True)
+    patched_origin_hooks = patch_recompiled_camera_origin_hooks(title_banks)
+    print(f"Camera origin hooks: {patched_origin_hooks}", flush=True)
+    patched_gimmick_culling = patch_recompiled_gimmick_culling(title_banks)
+    print(f"Camera gimmick visibility hooks: {patched_gimmick_culling}", flush=True)
 
     runner_build = workspace / "runner-build"
     run(str(cmake), "-S", str(nds / "runner"), "-B", str(runner_build), *cmake_options,

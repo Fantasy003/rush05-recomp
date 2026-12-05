@@ -177,6 +177,51 @@ class SonicContinuousCamera {
     uint32_t saved_separation_x_ = 0;
     uint32_t saved_separation_y_ = 0;
     uint16_t saved_lcd_ = 0;
+    int fov_percent_ = 100;
+    static inline bool center_enabled_ = false;
+    static inline bool wider_view_ = false;
+    static inline bool render_origin_valid_ = false;
+    static inline bool native_camera_phase_ = false;
+    static inline std::array<uint32_t, 4> native_origins_{};
+    static inline std::array<uint32_t, 4> render_origins_{};
+    static constexpr std::array<uint32_t, 4> origin_fields{
+        camera + 4u, camera + 8u, secondary + 4u, secondary + 8u,
+    };
+
+    static bool independent_stage_view() {
+        return (sonic_arm9_word(flags) & (linked | independent)) == independent;
+    }
+
+    static uint16_t halfword(uint32_t address) {
+        return static_cast<uint16_t>(sonic_arm9_word(address & ~3u) >>
+            (8u * (address & 3u)));
+    }
+    // Camera scale is world pixels per LCD pixel.
+    static inline std::array<uint16_t, 4> native_scales_{};
+    static inline std::array<uint16_t, 4> applied_scales_{};
+    static constexpr std::array<uint32_t, 4> scale_fields{
+        camera + 0x1eu, camera + 0x20u, secondary + 0x1eu, secondary + 0x20u,
+    };
+    static constexpr std::array<int, 2> lcd_extent{256, 192};
+
+    static unsigned piston_event_type(uint32_t event) {
+        if (event < 0x02000000u || event > 0x023ffff8u || (event & 1u)) return 0;
+        const unsigned id = halfword(event + 2u);
+        return id == 0xa0u || id == 0xa1u ? id : 0;
+    }
+
+    static uint32_t current_piston() {
+        const uint32_t task = sonic_arm9_word(0x022b4574u);
+        if (task < 0x022b49a8u || task >= 0x022b49a8u + 256u * 0x1cu ||
+            sonic_arm9_word(task + 12u) != 0x02312954u) return 0;
+        const uint32_t object = sonic_arm9_word(task + 16u);
+        return object >= 0x02000000u && object <= 0x023ffd60u && !(object & 3u) ? object : 0;
+    }
+
+    static void write_scale(size_t index, uint16_t value) {
+        if (halfword(scale_fields[index]) != value)
+            bus_device_write16(9, scale_fields[index], value);
+    }
 
     static bool valid_task(uint32_t task, uint32_t update, uint32_t destroy) {
         constexpr uint32_t pool = 0x022b49a8u;
@@ -192,7 +237,7 @@ class SonicContinuousCamera {
             bus_device_write32(9, address, value);
     }
 
-    static void refresh_object_loader(bool continuous) {
+    static void refresh_object_loader(bool continuous, bool rescan = false) {
         constexpr uint32_t event_task_slot = 0x0236aa90u;
         constexpr uint32_t linked_update = 0x0233545cu;
         constexpr uint32_t independent_update = 0x023353dcu;
@@ -203,8 +248,41 @@ class SonicContinuousCamera {
         if (work < 0x02000000u || work >= 0x02400000u || (work & 3u)) return;
         // The object task picks its scan bounds once. Its initializer fills the
         // new view and margins, then installs the matching incremental update.
-        if (sonic_arm9_word(work) == (continuous ? linked_update : independent_update))
+        const uint32_t update = sonic_arm9_word(work);
+        if (update == (continuous ? linked_update : independent_update) ||
+            (rescan && update == independent_update))
             write(work, initial_scan);
+    }
+
+    void apply_fov(int percent) {
+        if (percent == 100 && fov_percent_ == 100) return;
+        if (native_camera_phase_ && percent == fov_percent_) return;
+        for (unsigned i = 0; i < native_scales_.size(); ++i) {
+            const uint16_t current = halfword(scale_fields[i]);
+            if (fov_percent_ == 100 || current != applied_scales_[i]) native_scales_[i] = current;
+            const auto zoomed = static_cast<uint16_t>((native_scales_[i] * percent + 50) / 100);
+            write_scale(i, zoomed);
+            applied_scales_[i] = zoomed;
+        }
+        nds_gpu3d_set_stage_view_scale(
+            percent > 100 ? applied_scales_[0] : 256u,
+            percent > 100 ? applied_scales_[1] : 256u);
+        if (percent != fov_percent_) {
+            render_origin_valid_ = false;
+            refresh_object_loader(true, true);
+        }
+        fov_percent_ = percent;
+        wider_view_ = percent > 100;
+    }
+
+    void reset() {
+        nds_gpu3d_set_stage_view_scale(256u, 256u);
+        task_ = 0;
+        fov_percent_ = 100;
+        center_enabled_ = false;
+        wider_view_ = false;
+        render_origin_valid_ = false;
+        native_camera_phase_ = false;
     }
 
     static void route(uint16_t top_bit) {
@@ -214,13 +292,184 @@ class SonicContinuousCamera {
     }
 
 public:
+    ~SonicContinuousCamera() { reset(); }
+
+    static uint16_t world_sprite_scale(unsigned axis, uint16_t original, uint32_t draw_flags) {
+        // The sprite routine also draws screen-space particles and UI.
+        if (!wider_view_ || (draw_flags & 0x2080u) || !independent_stage_view())
+            return original;
+        const unsigned scale = halfword(camera + 0x1eu + 2u * axis);
+        if (scale <= 256u) return original;
+        return static_cast<uint16_t>((unsigned(original) * 256u + scale / 2u) / scale);
+    }
+
+    static uint16_t object_cull_scale(unsigned axis, uint16_t original) {
+        if (!wider_view_ || !independent_stage_view())
+            return original;
+        // The ARM9 culler decodes this operand as 512 minus the view scale.
+        // Keep its native object bounds and margins, but give it the exact
+        // world extent from the camera. The renderer still uses the inverse.
+        const unsigned scale = halfword(camera + 0x1eu + 2u * axis);
+        return scale >= 256u && scale <= 512u ? static_cast<uint16_t>(512u - scale) : original;
+    }
+
+    static uint32_t segment_cull_limit(unsigned axis, uint32_t original) {
+        if (!wider_view_ || !independent_stage_view()) return original;
+        // The shaft and spiral segments use a separate fixed-size visibility test.
+        // Extend its far edge by the additional world pixels, retaining the margin.
+        const int scale = halfword(scale_fields[axis]);
+        return original + std::max(0, scale - 256) * lcd_extent[axis] / 256;
+    }
+
+    static void prepare_segment_sprite(uint32_t object, uint32_t animator) {
+        if (!wider_view_ || !independent_stage_view() ||
+            object < 0x02000000u || object > 0x023ffd64u || (object & 3u) ||
+            animator != object + 0x19cu || sonic_arm9_word(object + 0x68u) != 0x02322fd0u)
+            return;
+
+        // The shaft and spiral billboards have an upright sprite plane. Their
+        // draw routine multiplies it in place, so old zoomed saves can contain
+        // a shrunken plane even after the shared scale has returned to 256.
+        constexpr uint32_t unit = 0x1000u;
+        const uint32_t matrix = animator + 0x24u;
+        if (sonic_arm9_word(matrix + 0x20u) != unit) return;
+        for (uint32_t offset : {4u, 8u, 12u, 20u, 24u, 28u})
+            if (sonic_arm9_word(matrix + offset)) return;
+        write(matrix, unit);
+        write(matrix + 0x10u, unit);
+    }
+
+    static uint32_t piston_cull_extent(bool below, uint32_t original, uint32_t object) {
+        if (!wider_view_ || !independent_stage_view() || !object || current_piston() != object)
+            return original;
+        const uint32_t event = sonic_arm9_word(object + 0x1e0u);
+        if (piston_event_type(event) != (below ? 0xa0u : 0xa1u)) return original;
+        const int pieces = static_cast<int8_t>(bus_debug_read8(9, event + 6u));
+        if (pieces <= 0) return original;
+
+        // The piston task is anchored at the moving head, but its shaft is
+        // drawn as 64-pixel pieces starting 60 pixels away in one direction.
+        // Keep the task alive while that shaft intersects the view.
+        const int reach = 60 + (pieces - 1) * 64 + 32;
+        const int32_t bound = static_cast<int32_t>(original);
+        return static_cast<uint32_t>(below ? std::max(bound, reach) : std::min(bound, -reach));
+    }
+
+    static uint32_t piston_scan_flags(uint32_t flags, uint32_t event) {
+        // A camera jump can carry an unspawned piston past the loader's edge
+        // band. Retry it anywhere in the normal scan rectangle. The loader
+        // already skips events whose live tasks own their map entries.
+        if (flags && wider_view_ && independent_stage_view() && piston_event_type(event))
+            return 0;
+        return flags;
+    }
+
+    static uint32_t piston_tile_position_matrix(uint32_t base, unsigned tile_flip, uint32_t animator) {
+        if (!wider_view_ || !independent_stage_view()) return base;
+        const uint32_t piston = current_piston();
+        if (!piston || (animator != piston + 0x20cu && animator != piston + 0x254u))
+            return base;
+
+        // An affine tile's placement follows the whole shaft. Its texture
+        // still uses the tile's own flip. The two shaft tiles are mirrored
+        // copies and otherwise collapse onto the same position when scaled.
+        const unsigned shaft_flip = (sonic_arm9_word(animator + 0x2cu) >> 7) & 3u;
+        return base + 16u * shaft_flip - 16u * tile_flip;
+    }
+
     bool active() const { return task_ != 0; }
+    bool centered() const { return center_enabled_; }
+    int fov_percent() const { return fov_percent_; }
+
+    // Runs after native tracking and before the camera's stage-specific offsets.
+    static void center_view() {
+        render_origin_valid_ = false;
+        if (!center_enabled_ || !independent_stage_view()) return;
+        const uint32_t player = sonic_arm9_word(0x0236ac60u);
+        if (player < 0x02000000u || player > 0x023fffe8u || (player & 3u)) return;
+
+        for (unsigned axis = 0; axis < 2; ++axis) {
+            const uint32_t offset = 4u * axis;
+            const int32_t target = static_cast<int32_t>(sonic_arm9_word(player + 0x10u + offset));
+            const int32_t low = static_cast<int32_t>(sonic_arm9_word(camera + 0x4cu + offset));
+            const int32_t high = static_cast<int32_t>(sonic_arm9_word(camera + 0x54u + offset));
+            const int32_t scale = halfword(camera + 0x1eu + 2u * axis);
+            const int32_t extent = scale * lcd_extent[axis];
+            const auto origin = std::clamp<int64_t>(
+                int64_t{target} - extent / 2, low, std::max<int64_t>(low, int64_t{high} - extent));
+            write(camera + 4u + offset, static_cast<uint32_t>(origin));
+            write(secondary + 4u + offset, static_cast<uint32_t>(origin));
+        }
+    }
+
+    static void begin_native_camera() {
+        if (center_enabled_ || !wider_view_ || native_camera_phase_ || !independent_stage_view())
+            return;
+        // Native tracking and attached-object camera scripts retain their
+        // original scale and lead. The wider viewport is applied for drawing.
+        for (size_t i = 0; i < origin_fields.size(); ++i) {
+            if (render_origin_valid_ && sonic_arm9_word(origin_fields[i]) == render_origins_[i])
+                write(origin_fields[i], native_origins_[i]);
+            write_scale(i, native_scales_[i]);
+        }
+        native_camera_phase_ = true;
+    }
+
+    static void latch_render_origin() {
+        // The camera has applied its stage-specific offsets. Tile streaming
+        // and the player model will both use these origins for this frame.
+        if ((!center_enabled_ && !wider_view_) || !independent_stage_view()) return;
+        const uint32_t player = sonic_arm9_word(0x0236ac60u);
+        const bool valid_player = player >= 0x02000000u && player <= 0x023fffe8u && !(player & 3u);
+        for (size_t i = 0; i < origin_fields.size(); ++i) {
+            native_origins_[i] = sonic_arm9_word(origin_fields[i]);
+            render_origins_[i] = native_origins_[i];
+            if (!native_camera_phase_) continue;
+            const unsigned axis = i % 2;
+            const uint32_t base = i < 2 ? camera : secondary;
+            const uint32_t offset = 4u * axis;
+            const int64_t origin = static_cast<int32_t>(native_origins_[i]);
+            const int64_t extent = int64_t{applied_scales_[i]} * lcd_extent[axis];
+            const int64_t native_extent = int64_t{native_scales_[i]} * lcd_extent[axis];
+            int64_t anchor = valid_player
+                ? static_cast<int32_t>(sonic_arm9_word(player + 0x10u + offset)) - origin
+                : native_extent / 2;
+            // Zoom around the player's actual position in the native view.
+            anchor = std::clamp<int64_t>(anchor, 0, native_extent);
+            const int64_t extra = native_extent ? anchor * (extent - native_extent) / native_extent : 0;
+            const int64_t low = static_cast<int32_t>(sonic_arm9_word(base + 0x4cu + offset));
+            const int64_t high = static_cast<int32_t>(sonic_arm9_word(base + 0x54u + offset));
+            render_origins_[i] = static_cast<uint32_t>(
+                std::clamp(origin - extra, low, std::max(low, high - extent)));
+            write(origin_fields[i], render_origins_[i]);
+            write_scale(i, applied_scales_[i]);
+        }
+        native_camera_phase_ = false;
+        render_origin_valid_ = true;
+    }
+
+    static void restore_render_origin() {
+        if (!render_origin_valid_ || !independent_stage_view()) return;
+        // The player task can change the camera while attached to a stage
+        // object. Keep that routine's flags and state, and use the latched
+        // origin for the stage objects and effects that draw after the player.
+        for (size_t i = 0; i < origin_fields.size(); ++i) {
+            if (native_camera_phase_) {
+                native_origins_[i] = sonic_arm9_word(origin_fields[i]);
+                write_scale(i, applied_scales_[i]);
+            }
+            write(origin_fields[i], render_origins_[i]);
+        }
+        native_camera_phase_ = false;
+    }
 
     void restore() {
         if (!active()) return;
         if (sonic_arm9_word(task_slot) == task_ &&
             valid_task(task_, 0x02339dd4u, 0x02339eecu) &&
             sonic_arm9_word(task_ + 16u) == work_) {
+            begin_native_camera();
+            apply_fov(100);
             write(flags, (sonic_arm9_word(flags) & ~mode_bits) | saved_mode_);
             write(previous_flags, (sonic_arm9_word(previous_flags) & ~mode_bits) | saved_mode_);
             write(camera + 0xd4u, saved_separation_x_);
@@ -237,21 +486,21 @@ public:
             route(saved_lcd_);
             refresh_object_loader(false);
         }
-        task_ = 0;
+        reset();
     }
 
-    void update(bool enabled) {
+    void update(bool enabled, bool center, int percent) {
         if (!enabled) {
             restore();
             return;
         }
         const uint32_t task = sonic_arm9_word(task_slot);
         if (!valid_task(task, 0x02339dd4u, 0x02339eecu)) {
-            task_ = 0;
+            reset();
             return;
         }
         const uint32_t work = sonic_arm9_word(task + 16u);
-        if (task_ != task || work_ != work) task_ = 0;
+        if (active() && (task_ != task || work_ != work)) reset();
         const uint32_t stage = sonic_arm9_word(0x022c4578u);
         const bool normal_act = (stage & 0x71u) == 1u &&
             bus_debug_read8(9, 0x022c457cu) < 7 &&
@@ -287,6 +536,14 @@ public:
         write(camera + 0xd8u, 0u);
         // Both views use player 0, as in the game's independent configuration.
         write(secondary + 0x38u, sonic_arm9_word(secondary + 0x38u) & ~target_byte);
+        if (center != center_enabled_ || percent != fov_percent_) {
+            begin_native_camera();
+            render_origin_valid_ = false;
+            native_camera_phase_ = false;
+            refresh_object_loader(true, true);
+        }
+        center_enabled_ = center;
+        apply_fov(percent);
         write(secondary + 0x3cu, sonic_arm9_word(camera + 0x3cu));
         write(secondary + 0x40u, sonic_arm9_word(camera + 0x40u));
         route(0x8000u);

@@ -25,6 +25,8 @@ struct SonicPcPreferences {
     int performance_governor = 1;
     int trick_button_jumps = 1;
     int continuous_camera = 0;
+    int centralize_camera = 1;
+    int camera_fov = 0;
     int battle_role = 0;   // 0 offline, 1 host, 2 join
     std::string battle_local_ip;
     std::string battle_peer_ip;
@@ -36,6 +38,10 @@ struct SonicPcPreferences {
 inline constexpr std::array<uint16_t, 8> kSonicRasterHeights{
     192, 240, 480, 560, 720, 1080, 1440, 2160
 };
+inline constexpr int sonic_camera_fov_percent(int choice) {
+    return 100 + 10 * choice;
+}
+inline constexpr int kSonicCameraFovMaxChoice = 5;
 extern SonicPcPreferences g_sonic_pc;
 SonicPcPreferences sonic_pc_defaults();
 void sonic_pc_load(const std::string& path);

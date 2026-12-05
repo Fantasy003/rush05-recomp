@@ -66,6 +66,10 @@ const char* kSonicFilters[3]{};
 const char* kSonicBorders[3]{};
 const char* const kSonicLanguages[] = {"English", "Espanol"};
 const char* kSonicOffOnChoices[2]{};
+const char* const kSonicCameraFovChoices[] = {
+    "100%", "110%", "120%", "130%", "140%", "150%"
+};
+static_assert(std::size(kSonicCameraFovChoices) == kSonicCameraFovMaxChoice + 1);
 const char* kSonicBattleRoles[3]{};
 
 void sonic_pc_window_pixels(int& width,int& height) {
@@ -218,6 +222,14 @@ std::vector<RecompRuntimeUiItem> sonic_build_menu_items() {
            sonic_text("Experimental. Single Screen in normal acts.",
                       "Experimental. Una pantalla en actos normales."),
            kSonicOffOnChoices);
+    choice("sonic.centralize_camera", Gameplay,
+           sonic_text("Centralize Camera", "Centrar camara"),
+           sonic_text("Keeps the character centered in Continuous Camera.",
+                      "Centra al personaje con Camara continua."), kSonicOffOnChoices);
+    choice("sonic.camera_fov", Gameplay, sonic_text("Camera FOV", "Campo de vision"),
+           sonic_text("Adjusts the view in Continuous Camera.",
+                      "Ajusta la vista en Camara continua."),
+           kSonicCameraFovChoices);
     choice("sonic.performance_governor", Gameplay,
            sonic_text("Performance Governor","Ajuste automatico de rendimiento"),
            sonic_text("Applies next launch.","Se aplica al reabrir."), kSonicOffOnChoices);
@@ -257,6 +269,8 @@ int* sonic_menu_preference(const char* key) {
     if (std::strcmp(key,"sonic.performance_governor")==0) return &g_sonic_pc.performance_governor;
     if (std::strcmp(key,"sonic.trick_button_jumps")==0) return &g_sonic_pc.trick_button_jumps;
     if (std::strcmp(key,"sonic.continuous_camera")==0) return &g_sonic_pc.continuous_camera;
+    if (std::strcmp(key,"sonic.centralize_camera")==0) return &g_sonic_pc.centralize_camera;
+    if (std::strcmp(key,"sonic.camera_fov")==0) return &g_sonic_pc.camera_fov;
     if (std::strcmp(key,"sonic.battle_role")==0) return &g_sonic_pc.battle_role;
     return nullptr;
 }
@@ -267,9 +281,12 @@ int runtime_menu_get_value(void*,const RecompRuntimeUiItem* item,int* out) {
     *out = *value;
     return 1;
 }
+int runtime_menu_is_enabled(void*, const RecompRuntimeUiItem* item);
+
 int runtime_menu_set_value(void* context,const RecompRuntimeUiItem* item,int value) {
     auto* state = static_cast<RuntimeMenuState*>(context);
-    if (!state || !item || value < item->minimum || value > item->maximum) return 0;
+    if (!state || !item || value < item->minimum || value > item->maximum ||
+        !runtime_menu_is_enabled(context, item)) return 0;
     int* preference = sonic_menu_preference(item->key);
     if (!preference) return 0;
     const auto previous = g_sonic_pc;
@@ -288,6 +305,8 @@ int runtime_menu_set_value(void* context,const RecompRuntimeUiItem* item,int val
     if (preference == &g_sonic_pc.performance_governor ||
         preference == &g_sonic_pc.trick_button_jumps ||
         preference == &g_sonic_pc.continuous_camera ||
+        preference == &g_sonic_pc.centralize_camera ||
+        preference == &g_sonic_pc.camera_fov ||
         preference == &g_sonic_pc.dual_monitors_inverted) return 1;
     if (preference == &g_sonic_pc.dual_monitors) {
         state->dual_monitors_changed = true;
@@ -416,8 +435,13 @@ int runtime_menu_run_action(void* context,const RecompRuntimeUiItem* item) {
     return 0;
 }
 int runtime_menu_is_enabled(void*,const RecompRuntimeUiItem* item) {
-    return std::strcmp(item->key, "sonic.dual_monitors_inverted") != 0 ||
-        g_sonic_pc.dual_monitors;
+    if (std::strcmp(item->key, "sonic.dual_monitors_inverted") == 0)
+        return g_sonic_pc.dual_monitors;
+    if (std::strcmp(item->key, "sonic.centralize_camera") == 0)
+        return g_sonic_pc.continuous_camera;
+    if (std::strcmp(item->key, "sonic.camera_fov") == 0)
+        return g_sonic_pc.continuous_camera;
+    return 1;
 }
 void runtime_menu_save(void* context) {
     auto* state=static_cast<RuntimeMenuState*>(context);if(!state)return;
