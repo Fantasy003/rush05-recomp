@@ -511,7 +511,8 @@ public:
         const uint32_t work = sonic_arm9_word(task + 16u);
         if (active() && (task_ != task || work_ != work)) reset();
         const uint32_t stage = sonic_arm9_word(0x022c4578u);
-        const bool normal_act = (stage & 0x71u) == 1u &&
+        // The stage timer flag clears before results while the camera is still live.
+        const bool normal_act = (stage & 0x70u) == 0u && (stage & 3u) != 0u &&
             bus_debug_read8(9, 0x022c457cu) < 7 &&
             bus_debug_read8(9, 0x022c457du) < 2;
         if (!normal_act) {
@@ -578,6 +579,7 @@ struct SonicFrameView {
     bool stage_ready_art = false;
     bool special_intro_art = false;
     bool special_stage_play = false;
+    bool special_stage_tap = false;
     bool native_options = false;
 
     uint8_t foreground_layers() const {
@@ -640,7 +642,7 @@ void sonic_predict_lcd(SonicFrameView& view, int published_lcd) {
                  published_lcd, target, signal);
 }
 
-SonicFrameView sonic_frame_view(bool separate, bool fit, bool menu_open, int main_lcd,
+SonicFrameView sonic_frame_view(bool separate, bool menu_open, int main_lcd,
                                uint64_t now_ns) {
     uint32_t scene_work = 0;
     const SonicScene scene = sonic_current_scene(&scene_work);
@@ -656,7 +658,7 @@ SonicFrameView sonic_frame_view(bool separate, bool fit, bool menu_open, int mai
     const bool zone_dialog = scene == SonicScene::ZoneDialog;
     const bool selected = map_stats || menu_art || zone_dialog ||
         scene == SonicScene::ZoneActSelect || scene == SonicScene::Selection;
-    const bool single_screen = !separate && !menu_open && g_sonic_pc.screen_mode;
+    const bool single_screen = !separate && g_sonic_pc.screen_mode;
     const bool compose_menu = single_screen && menu_art;
     const bool show_map_stats = single_screen && map_stats;
     const bool map_menu = zone_dialog || scene == SonicScene::ZonePause ||
@@ -749,12 +751,11 @@ SonicFrameView sonic_frame_view(bool separate, bool fit, bool menu_open, int mai
         scene == SonicScene::Gameplay;
     const bool game_paused = (boss || scene == SonicScene::Gameplay) &&
         (bus_debug_read8(9, 0x022c4ef0u) & 1u) != 0;
-    const bool force_dual = (fit || separate) && (menu_open || game_paused);
+    const bool force_dual = separate && (menu_open || game_paused);
     const bool boss_results = scene == SonicScene::Results &&
         bus_debug_read8(9, 0x022c457du) == 2;
     // Engine A draws the regular-act start prompt and results on its routed LCD.
-    const bool focus_scene = player || boss_results ||
-        (!separate && fit && scene == SonicScene::Results);
+    const bool focus_scene = single_screen || player || boss_results;
     return {
         sonic_pc_focus_screen(g_sonic_pc.screen_mode != 0, focus_scene && !force_dual, main_lcd),
         player,
@@ -833,7 +834,7 @@ bool sonic_apply_pc_video(FrontendPresentation& p, NdsFrontendOptions& options,
     const bool different_window = !previous ||
         sonic_pc_fullscreen_mode(previous->window_mode, p.separate) != mode;
     const bool different_size = !previous || previous->resolution != g_sonic_pc.resolution;
-    const bool auto_orientation = previous && g_sonic_pc.resolution == 0 &&
+    const bool auto_orientation = previous &&
         (previous->screen_mode != g_sonic_pc.screen_mode ||
          previous->aspect_mode != g_sonic_pc.aspect_mode);
     const int window_count = p.separate ? 2 : 1;
@@ -844,13 +845,18 @@ bool sonic_apply_pc_video(FrontendPresentation& p, NdsFrontendOptions& options,
         }
         if (mode == NdsFullscreenMode::Off && (different_window || different_size || auto_orientation)) {
             int width, height;
-            sonic_pc_window_pixels(width, height);
+            sonic_pc_window_pixels(width, height, p.separate);
             if (p.separate && g_sonic_pc.resolution == 0) {
                 width = p.screen_widths[screen] * kWindowScale;
                 height = kScreenHeight * kWindowScale;
             }
 #if defined(NDS_HAVE_SDL3)
             const SDL_DisplayID display = p.separate ? SDL_GetDisplayForWindow(window) : 0;
+#endif
+#if defined(NDS_HAVE_SDL3)
+            const float aspect = !p.separate && g_sonic_pc.screen_mode
+                ? static_cast<float>(width) / height : 0.0f;
+            SDL_SetWindowAspectRatio(window, aspect, aspect);
 #endif
             if (!SDL_SetWindowBordered(window, true) ||
                 !SDL_SetWindowSize(window, width, height)) return false;

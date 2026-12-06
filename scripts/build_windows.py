@@ -53,7 +53,6 @@ def apply_patches(nds, ui):
         (nds, "ndsrecomp-runner.patch"),
         (nds, "sonic-display.patch"),
         (ui, "recomp-ui.patch"),
-        (ui, "sonic-options-ui.patch"),
     )
     for checkout, name in patches:
         # Dependency archives are staged inside the project by default. Apply

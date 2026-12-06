@@ -17,24 +17,23 @@ This repository contains the project source, runtime patches, and build tooling.
 2. [ndsrecomp](https://github.com/RetroPortingToolKit/ndsrecomp) uses the separately supplied [rushrecomp](https://github.com/Tekkra-Pi/rushrecomp) analysis configs to locate ARM and Thumb code. It translates that code ahead of time to C, with dispatch tables that map guest program counters to the resulting host functions. The alignment guard rejects invalid ARM entry points that would otherwise round down and loop.
 3. MinGW compiles the generated C and links the banks into the Windows runner. The runner provides the DS memory map, CPU scheduling, graphics, audio, touch input, and save devices. Guest code outside the static banks can use the runtime's instruction interpreter. The original ROM supplies game resources during play.
 4. The runner boots directly with FreeBIOS and generated firmware. A runtime patch exposes the LCD HBlank status bit used by the original game's scanline polling code.
-5. SDL3 presents the output and handles Windows input. **Single Screen** follows the active DS display in supported gameplay. **Widescreen** fills the output in that mode while keeping the dual-screen menu proportional. The 30/60/120 FPS settings control presentation. The 120 option adds blended frames on supported displays while the game's logic runs at DS timing.
+5. SDL3 presents the output and handles Windows input. **Single Screen** follows the active DS display in supported gameplay. **Widescreen** and **Ultrawide** keep the selected aspect through gameplay, menus, and results in Single Screen mode. The 30/60/120 FPS settings control presentation. The 120 option adds blended frames on supported displays while the game's logic runs at DS timing.
 
 This is a work in progress. The Windows build and startup path have been tested. Compatibility across the full campaign, special stages, and multiplayer is unverified. The shipped configuration has networking disabled.
 
 ## Display and in-game options
 
-Open **Options** from the main menu to find **Display**, **Controls**, and
-**Gameplay** beside the original options. Select a row with the mouse or press
-the control bound to Nintendo DS **R** to open the settings. Esc also opens
-these settings during play.
+Open **Options** from the main menu, then select **PC Settings** or press
+the control bound to Nintendo DS **R**. The Settings page opens beside Tails
+with the original sections and controls. Press **Esc** to return to Options.
 
 **HD Textures** locally scales decoded 3D textures by 4× with xBR and uses a
 720p minimum 3D raster when OpenGL 4.3 compute is available. **Widescreen**
 (16:9) and **Ultrawide** (21:9) show more of the stage in Single Screen mode.
 Changing HD Textures or Aspect takes effect after restarting the game. The
 wider camera caps the combined aspect and FOV at a 512-pixel world span to
-fit the stage tile maps. Dual-screen and unsupported scenes retain their
-original proportions.
+fit the stage tile maps. **Original** uses 4:3 in Single Screen mode. Menus
+and results preserve the proportions of their original art on the selected canvas.
 
 ## v28 settings and Linux build
 
@@ -73,7 +72,7 @@ python scripts/build_windows.py `
 
 The first build generates substantial C sources. Use a higher job count only if the machine has memory for it. The script writes to a fresh `build` directory. Pass `--work-dir` with a new path for another build.
 
-Open `build/SonicRush/SonicRush.exe` and select the same ROM. It remembers your choice for the next launch. Hold **Shift** while launching or use `--choose-rom` to select it again. Press **Esc** to open the PC settings. Saves and preferences live under `%LOCALAPPDATA%\SonicRushRecomp`.
+Open `build/SonicRush/SonicRush.exe` and select the same ROM. It remembers your choice for the next launch. Hold **Shift** while launching or use `--choose-rom` to select it again. Open **Options** from the main menu to access PC Settings. Saves and preferences live under `%LOCALAPPDATA%\SonicRushRecomp`.
 
 ## Credits and license
 
