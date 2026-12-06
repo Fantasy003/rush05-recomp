@@ -320,7 +320,28 @@
          if (view.stage_ready_art) {
              const int art_lcd = 1 - focus;
              sonic_upload_screen(presentation, art_lcd, art_lcd,
-@@ -2631,40 +2692,112 @@
+@@ -2627,44 +2688,132 @@
+             }
+         }
+         const uint8_t background = g_sonic_pc.border == 2 ? 20 : 0;
+-        SDL_SetRenderDrawColor(renderer, background, background, background, 255);
++        uint32_t matte = uint32_t{background} * 0x010101u;
++        if (single_canvas && fit && focus >= 0) {
++            const auto* frame = focus == 0 ? top_pixels : bottom_pixels;
++            const int width = focus == 0 ? top_width : bottom_width;
++            if (width == kScreenWidth) {
++                // During fades the two LCDs can change scene on different
++                // frames. Match the fade color across the window while the
++                // centered native art retains its usual scale.
++                const uint32_t corner = frame[0];
++                if (corner == frame[kScreenWidth - 1] &&
++                    corner == frame[(kScreenHeight - 1) * kScreenWidth] &&
++                    corner == frame[kScreenWidth * kScreenHeight - 1])
++                    matte = corner;
++            }
++        }
++        SDL_SetRenderDrawColor(renderer, (matte >> 16) & 255, (matte >> 8) & 255,
++                               matte & 255, 255);
          SDL_RenderClear(renderer);
          const SDL_Rect top_rect = sonic_screen_rect(0);
          const SDL_Rect bottom_rect = sonic_screen_rect(1);
@@ -449,7 +470,7 @@
              }
              if (virtual_stylus_visible)
                  draw_virtual_stylus(renderer, bottom_rect, virtual_stylus_x, virtual_stylus_y);
-@@ -2675,7 +2808,7 @@
+@@ -2675,7 +2824,7 @@
              const auto labels = sonic_stage_ready_labels(nds_gpu2d_framebuffer(1 - focus));
              if (!presentation.focus_panel) {
                  presentation.focus_panel = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
@@ -458,7 +479,7 @@
              }
              // Linear filtering can sample past the label rectangle. Initialize
              // a transparent pixel on every side of it in the shared texture.
-@@ -2694,21 +2827,79 @@
+@@ -2694,21 +2843,79 @@
                  const SDL_FRect dest{float(screen.x + screen.w - 83), float(screen.y + 48), 79, 54};
                  SDL_RenderTexture(renderer, presentation.focus_panel, &sample, &dest);
              }
@@ -549,7 +570,7 @@
              const auto* pixels = nds_gpu2d_framebuffer(view.panel_lcd);
              const SDL_Rect region{0,0,crop.w,crop.h};
              const SDL_FRect sample{0,0,float(crop.w),float(crop.h)};
-@@ -2716,6 +2907,8 @@
+@@ -2716,6 +2923,8 @@
                      pixels + crop.y * 256 + crop.x, 256 * sizeof(uint32_t)))
                  SDL_RenderTexture(renderer, presentation.focus_panel, &sample, &dest);
          }
@@ -558,7 +579,7 @@
          if (view.title_prompt) {
              const auto& crop = kSonicTitlePromptSource;
              const auto* start_pixels = nds_gpu2d_framebuffer(1) + crop.y * 256 + crop.x;
-@@ -2749,7 +2942,7 @@
+@@ -2749,7 +2958,7 @@
                  }
                  if (!presentation.focus_panel)
                      presentation.focus_panel = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
@@ -567,7 +588,7 @@
                  const SDL_Rect region{0, 0, crop.w, crop.h};
                  if (presentation.focus_panel && SDL_UpdateTexture(presentation.focus_panel, &region,
                          button_pixels.data(), crop.w * sizeof(uint32_t))) {
-@@ -2820,6 +3013,8 @@
+@@ -2820,6 +3029,8 @@
  #endif
          if (lcd >= 0) {
              render_screen(presentation, monitor, screen_rect);
@@ -576,7 +597,7 @@
              if (lcd == 1 && virtual_stylus_visible)
                  draw_virtual_stylus(renderer, screen_rect, virtual_stylus_x, virtual_stylus_y);
              if (monitor == 0)
-@@ -2965,9 +3160,13 @@
+@@ -2965,9 +3176,13 @@
          static_cast<unsigned>(options.supersampling),
          static_cast<unsigned>(options.antialiasing),
          static_cast<unsigned>(options.internal_resolution));
@@ -593,7 +614,7 @@
      if (!nds_gpu3d_set_output_width(output_width)) {
          std::fprintf(stderr,
                       "[sdl] adaptive 3D width %u is unavailable\n",
-@@ -3007,19 +3206,22 @@
+@@ -3007,19 +3222,22 @@
      // something can consume them.
      nds_gpu2d_set_hd_emit(initial_internal_resolution > 1 &&
                            presentation.gl_top);
@@ -622,7 +643,7 @@
      } else if ((presentation.gl_top || options.adaptive_screens ||
                  options.internal_resolution > 1 ||
                  nds_gpu3d_renderer_policy() == NdsGpu3dRendererPolicy::Compute) &&
-@@ -3105,7 +3307,7 @@
+@@ -3105,7 +3323,7 @@
      std::fprintf(stderr,
          "[sdl] controls: gamepad=Player 1 | bottom mouse=touch | "
          "arrows=D-pad | Z=A X=B | A=Y S=X | Q=L W=R | "
@@ -631,7 +652,7 @@
          options.tab_turbo ? " | hold Tab=turbo" : "");
      if (options.relative_mouse_touch) {
          std::fprintf(stderr,
-@@ -3192,6 +3394,7 @@
+@@ -3192,6 +3410,7 @@
      uint16_t controller_pressed = 0;
      uint16_t mouse_pressed = 0;
      unsigned title_start_frames = 0;
@@ -639,7 +660,7 @@
      uint16_t mph_prime_pressed = 0;
      // Left analog stick mapped to the D-pad (movement in MPH, menus
      // everywhere), kept separate from button-event state so a wobbling
-@@ -3201,7 +3404,8 @@
+@@ -3201,7 +3420,8 @@
          nds_set_key_mask(static_cast<uint16_t>(
              0x0FFFu &
              ~(keyboard_pressed | controller_pressed | mouse_pressed |
@@ -649,7 +670,7 @@
      };
      publish_keys();
      nds_set_touch(0, 0, false);
-@@ -3213,6 +3417,7 @@
+@@ -3213,6 +3433,7 @@
          return sonic_apply_pc_video(presentation, options, &previous);
      };
      runtime_menu_state.apply_internal_resolution = [&](int preset, int) {
@@ -657,7 +678,7 @@
          if (presentation.gl_top || options.adaptive_screens || options.internal_resolution != 1)
              return false;
          const int active_preset = presentation.pc_governor_stage >= 2u
-@@ -3220,6 +3425,7 @@
+@@ -3220,6 +3441,7 @@
          const bool applied = active_preset == presentation.pc_raster_preset ||
              sonic_apply_internal_resolution(active_preset, presentation.pc_raster_preset, presentation);
          if (applied) {
@@ -665,7 +686,7 @@
              presentation.pc_raster_preset = active_preset;
              for (int screen = 0; screen < 2; ++screen) {
                  if (presentation.raster_textures[screen]) SDL_DestroyTexture(presentation.raster_textures[screen]);
-@@ -3239,8 +3445,7 @@
+@@ -3239,8 +3461,7 @@
      g_sonic_menu=&runtime_menu_state;
      runtime_menu_state.items = sonic_build_menu_items();
      RecompRuntimeUiConfig runtime_menu_config{};
@@ -675,7 +696,7 @@
      runtime_menu_config.navigation_help = g_sonic_menu_help;
      runtime_menu_config.text_edit_help = g_sonic_text_help;
      runtime_menu_config.items = runtime_menu_state.items.data();
-@@ -3260,6 +3465,7 @@
+@@ -3260,6 +3481,7 @@
      RecompRuntimeUi* runtime_ui =
          recomp_runtime_ui_create(&runtime_menu_config);
      runtime_menu_state.ui=runtime_ui;
@@ -683,7 +704,7 @@
      if (!runtime_ui) { std::fprintf(stderr, "[sdl] runtime menu unavailable\n"); }
      bool compute_failed = false;
      bool mouse_down = false;
-@@ -3276,7 +3482,7 @@
+@@ -3276,7 +3498,7 @@
      MphTouchSequence mph_touch_sequence{};
      float mph_virtual_x = 128.0f;
      float mph_virtual_y = 96.0f;
@@ -692,7 +713,7 @@
      // Right stick + triggers drive Prime Controls camera aim and fire,
      // engaging while used and idling back out so the touchscreen and menus
      // keep working when the sticks rest.
-@@ -3620,8 +3826,9 @@
+@@ -3620,8 +3842,9 @@
      uint32_t audio_min_queue = std::numeric_limits<uint32_t>::max();
      uint32_t audio_max_queue = 0;
      bool sonic_menu_paused=false;
@@ -703,7 +724,7 @@
      const bool camera_supported = options.savestate_rom_sha1 ==
          "bc617530bb9b6e4179f2e54d7816c38676812dde";
      uint64_t host_key_presses = 0;
-@@ -4002,13 +4209,19 @@
+@@ -4002,13 +4225,19 @@
                  RecompRuntimeUiInput menu_input{};
                  const SDL_Scancode scancode = sdl_event_scancode(event);
                  const bool was_open = runtime_menu_open();
@@ -724,7 +745,7 @@
                      recomp_runtime_ui_handle_input(
                          runtime_ui, menu_input, event.type == SDL_KEYDOWN,
                          event.key.repeat)) {
-@@ -4076,7 +4289,6 @@
+@@ -4076,7 +4305,6 @@
                          }
                          blend_cache.lcd_mask = 0;
                          sonic_reset_history(presentation);
@@ -732,7 +753,7 @@
                          // A load re-primes the machine, so it also opens a new
                          // digest epoch: it is the only alignment point two
                          // independently launched processes share, since
-@@ -4178,13 +4390,13 @@
+@@ -4178,13 +4406,13 @@
                      if(event.type==SDL_CONTROLLERBUTTONDOWN)sonic_capture_binding(runtime_menu_state,false,button);
                      continue;
                  }
@@ -752,7 +773,7 @@
                      recomp_runtime_ui_handle_input(
                          runtime_ui, menu_input,
                          event.type == SDL_CONTROLLERBUTTONDOWN, false)) {
-@@ -4224,6 +4436,21 @@
+@@ -4224,6 +4452,21 @@
                      publish_keys();
                  }
              }
@@ -774,7 +795,7 @@
              if (runtime_menu_open() &&
                  (event.type == SDL_MOUSEBUTTONDOWN ||
                   event.type == SDL_MOUSEBUTTONUP ||
-@@ -4234,6 +4461,16 @@
+@@ -4234,6 +4477,16 @@
                  event.type == SDL_MOUSEBUTTONDOWN &&
                  event.button.button == SDL_BUTTON_LEFT &&
                  event.button.windowID == presentation.window_ids[0];
@@ -791,7 +812,7 @@
              if (primary_left_down && g_sonic_title_button.w) {
                  const auto& button = g_sonic_title_button;
                  if (event.button.x >= button.x && event.button.x < button.x + button.w &&
-@@ -4253,7 +4490,7 @@
+@@ -4253,7 +4506,7 @@
                  primary_left_down ||
                  (bottom_left_down && mph_prime_unified_window_focus);
              const SDL_Rect top_hit = sonic_screen_rect(0);
@@ -800,7 +821,7 @@
              const NdsLogicalRect stacked_top_screen{
                  top_hit.x, top_hit.y, g_sonic_focus_screen == 1 ? 0 : top_hit.w, top_hit.h};
              const NdsLogicalRect stacked_bottom_touch{
-@@ -4439,7 +4676,7 @@
+@@ -4439,7 +4692,7 @@
              focus_release_pending = false;
          }
  
@@ -809,7 +830,7 @@
          mph_pad_frame_x = 0;
          mph_pad_frame_y = 0;
          if (controller) {
-@@ -4746,9 +4983,11 @@
+@@ -4746,9 +4999,11 @@
              const bool was_continuous = continuous_camera.active();
              const bool was_centered = continuous_camera.centered();
              const int previous_fov = continuous_camera.fov_percent();
@@ -823,7 +844,7 @@
              if (was_continuous != continuous_camera.active() ||
                  was_centered != continuous_camera.centered() ||
                  previous_fov != continuous_camera.fov_percent()) {
-@@ -4808,8 +5047,11 @@
+@@ -4808,8 +5063,11 @@
              }
          }
  
@@ -837,7 +858,7 @@
          if (mouse_down || touch_release_pending)
              ++touch_frames_held;
          if (touch_release_pending && touch_frames_held >= 2) {
-@@ -4842,26 +5084,62 @@
+@@ -4842,26 +5100,63 @@
          // presentation deadlines so the intermediate frame is visible for
          // roughly half a frame, then maintain audio backpressure separately.
          const int published_lcd = nds_gpu2d_presented_main_screen();
@@ -875,7 +896,8 @@
 +            else if (scene == SonicScene::MainMenu) {
 +                panorama = Panorama::MainMenu;
 +                panorama_lcds = 1u;
-+            } else if (scene == SonicScene::ZoneMap || scene == SonicScene::ZoneDialog)
++            } else if (scene == SonicScene::ZoneMap || scene == SonicScene::ZoneDialog ||
++                       scene == SonicScene::ZonePause)
 +                panorama = Panorama::WorldMap;
 +            else if (scene == SonicScene::ZoneActSelect || scene == SonicScene::Selection)
 +                panorama = Panorama::Panel;
@@ -910,7 +932,7 @@
                      view.player = view.player || rings;
                      view.focus = 1 - lcd;
                      view.pan_gameplay = false;
-@@ -4900,7 +5178,7 @@
+@@ -4900,7 +5195,7 @@
          }
          const uint64_t blend_deadline_ns = real_deadline_ns > half_frame_ns
              ? real_deadline_ns - half_frame_ns : 0;
@@ -919,7 +941,7 @@
                                          (shown_frames & 1u) == 0;
          const uint32_t* const native_top = nds_gpu2d_framebuffer(0);
          const uint32_t* top_pixels = native_top;
-@@ -4918,8 +5196,47 @@
+@@ -4918,8 +5213,47 @@
          else if (nds_gpu2d_direct_present_frame_active())
              top_width = nds_gpu3d_output_width();
          if (options.adaptive_screens & NDS_ADAPTIVE_BOTTOM)
@@ -969,7 +991,7 @@
          phase_adaptive_ticks +=
              SDL_GetPerformanceCounter() - adaptive_start;
          observe_top_black_bands(native_top, shown_frames);
-@@ -4940,16 +5257,21 @@
+@@ -4940,16 +5274,21 @@
          // presenter is excluded above; direct-present frames are excluded
          // again per frame because their top surface lives on the GPU.
          NdsGpu2dPcRasterFrame hd_layers{};
@@ -995,7 +1017,7 @@
              blend_cache.lcd_mask == blend_lcds && wall_paced &&
              !nds_gpu2d_direct_present_frame_active() &&
              (!(blend_lcds & 1u) || blend_cache.widths[0] == top_width) &&
-@@ -5000,7 +5322,7 @@
+@@ -5000,7 +5339,7 @@
                  mph_prime_virtual_stylus || generic_virtual_stylus,
                  mph_virtual_x, mph_virtual_y,
                  savestate_notice.empty() ? nullptr : savestate_notice.c_str(),
@@ -1004,7 +1026,7 @@
              if (!presentation_ticks.ok) {
                  compute_failed = true;
                  running = false;
-@@ -5653,3 +5975,6 @@
+@@ -5653,3 +5992,6 @@
      return "{\"active\":0}";
  #endif
  }
@@ -1030,7 +1052,7 @@
  bool g_adaptive_skybox_fill = false;
  bool g_adaptive_center_native = false;
  uint32_t g_adaptive_center_max_polygons = 0;
-@@ -152,12 +155,37 @@
+@@ -152,12 +155,54 @@
  std::vector<uint32_t> g_hd_below_pixels;
  NdsGpu2dHdFrame g_hd_frame{};
  struct PcRasterLayers {
@@ -1060,6 +1082,23 @@
 +};
 +SonicWorldMap g_sonic_world_maps[2];
 +
++// Stage tile uploads use a 64-cell square cut out of 8x8 metatiles.
++// Keep the authored columns past that upload window for the wide renderer.
++struct SonicStageTerrain {
++    static constexpr int size = 72;
++    struct Layer {
++        std::array<uint16_t, size * size> entries{};
++        bool matches_vram = false;
++        uint16_t tile(int x, int y) const {
++            return x >= 0 && x < size && y >= 0 && y < size ? entries[y * size + x] : 0u;
++        }
++    };
++    std::array<Layer, 2> layers;
++    int phase_x = 0;
++    int phase_y = 0;
++};
++SonicStageTerrain g_sonic_stage_terrain[2];
++
 +struct SonicPanorama {
 +    NdsSonicPanorama mode = NdsSonicPanorama::None;
 +    unsigned lcd_mask = 0;
@@ -1071,7 +1110,7 @@
  // PC menu foreground. Each render job owns one row of the back buffer.
  Frame g_menu_foreground[2];
  std::array<bool, 192> g_menu_foreground_rows[2]{};
-@@ -487,7 +515,7 @@
+@@ -487,7 +532,7 @@
  // with bit 15 as the "opaque" flag; target/priority/order are per-layer
  // constants on a text BG so they live once beside the buffer.
  struct BgLine {
@@ -1080,7 +1119,7 @@
      uint8_t prio = 0;
      uint8_t target = 0;
      uint8_t order = 0;
-@@ -536,7 +564,8 @@
+@@ -536,7 +581,8 @@
  
  void decode_text_line(const Unit& u, int engine, int bg, int y,
                        const uint8_t* palette,
@@ -1090,7 +1129,7 @@
      TextLine line = prepare_text_line(u, engine, bg, y, palette, &vram);
      out.prio = static_cast<uint8_t>(line.cnt & 3u);
      out.target = static_cast<uint8_t>(1u << bg);
-@@ -544,8 +573,8 @@
+@@ -544,8 +590,8 @@
  
      if ((line.cnt & 0x40u) && u.bg_mosaic_x) {
          // Mosaic-X resamples per pixel; keep the exact per-pixel path.
@@ -1101,7 +1140,7 @@
              out.color[x] = p.valid
                  ? static_cast<uint16_t>(p.color | 0x8000u) : 0u;
          }
-@@ -567,10 +596,10 @@
+@@ -567,10 +613,10 @@
      }
  
      int x = 0;
@@ -1115,7 +1154,7 @@
          const uint32_t map_addr =
              row_base + ((sx & 0xF8u) >> 2) + ((sx & line.width_extra) << 3);
          const uint16_t tile = static_cast<uint16_t>(
-@@ -651,7 +680,8 @@
+@@ -651,7 +697,8 @@
  
  void decode_affine_line(const Unit& u, int engine, int bg, int y,
                          const uint8_t* palette,
@@ -1125,7 +1164,7 @@
      const uint16_t cnt = u.bgcnt[bg];
      setup_affine_output(u, bg, out);
  
-@@ -679,8 +709,9 @@
+@@ -679,8 +726,9 @@
      const int affine = bg - 2;
      const int mosaic_width =
          (cnt & 0x0040u) ? static_cast<int>(u.bg_mosaic_x) + 1 : 1;
@@ -1137,18 +1176,22 @@
          const int32_t final_x = line_x + sample_x * u.pa[affine];
          const int32_t final_y = line_y + sample_x * u.pc[affine];
          if ((static_cast<uint32_t>(final_x | final_y) & overflowmask) != 0u)
-@@ -706,7 +737,9 @@
+@@ -706,9 +754,12 @@
  
  void decode_extended_line(const Unit& u, int engine, int bg, int y,
                            const uint8_t* palette,
 -                          const NdsVramRendererView& vram, BgLine& out) {
 +                          const NdsVramRendererView& vram, BgLine& out,
 +                          int first_x = 0, int width = 256,
-+                          const SonicWorldMap* world_map = nullptr) {
++                          const SonicWorldMap* world_map = nullptr,
++                          const SonicStageTerrain* terrain = nullptr, int edge = 0) {
      const uint16_t cnt = u.bgcnt[bg];
-     setup_affine_output(u, bg, out);
+-    setup_affine_output(u, bg, out);
++    if (!terrain) setup_affine_output(u, bg, out);
  
-@@ -733,8 +766,9 @@
+     int32_t line_x = 0;
+     int32_t line_y = 0;
+@@ -733,8 +784,9 @@
          const uint32_t overflow_y = (cnt & 0x2000u) ? 0u : ~ymask;
          const uint32_t bitmap_base = (cnt & 0x1F00u) << 6u;
          const bool direct = (cnt & 0x0004u) != 0u;
@@ -1160,25 +1203,43 @@
              const int32_t final_x = line_x + sample_x * u.pa[affine];
              const int32_t final_y = line_y + sample_x * u.pc[affine];
              if ((static_cast<uint32_t>(final_x) & overflow_x) ||
-@@ -777,8 +811,9 @@
+@@ -777,19 +829,41 @@
      }
      const bool extpal = (u.dispcnt & 0x40000000u) != 0u;
      yshift -= 3u;
 -    for (int x = 0; x < 256; ++x) {
 -        const int sample_x = x - (x % mosaic_width);
 +    for (int x = 0; x < width; ++x) {
++        if (terrain && x == edge) x = width - edge;
 +        const int guest_x = x + first_x;
 +        const int sample_x = guest_x - ((guest_x % mosaic_width + mosaic_width) % mosaic_width);
          const int32_t final_x = line_x + sample_x * u.pa[affine];
          const int32_t final_y = line_y + sample_x * u.pc[affine];
-         if ((static_cast<uint32_t>(final_x | final_y) & overflowmask) != 0u)
-@@ -789,7 +824,15 @@
+-        if ((static_cast<uint32_t>(final_x | final_y) & overflowmask) != 0u)
+-            continue;
++        const bool overflow = (static_cast<uint32_t>(final_x | final_y) & overflowmask) != 0u;
++        if (overflow && !terrain) continue;
+         const uint32_t map_addr =
+             map_base +
+             (((((static_cast<uint32_t>(final_y) & coordmask) >> 11u)
                  << yshift) +
                ((static_cast<uint32_t>(final_x) & coordmask) >> 11u))
               << 1u);
 -        const uint16_t tile = bg_view16(vram, engine, map_addr);
 +        uint16_t tile;
-+        if (world_map && (guest_x < 0 || guest_x >= 256)) {
++        if (terrain) {
++            const int x_tile = final_x >> 11;
++            const int y_tile = final_y >> 11;
++            // The guest fills eight metatiles starting at the enclosing
++            // 64-pixel boundary. Any partial tile beyond those metatiles
++            // must not wrap into the adjacent row of the staging buffer.
++            const bool outside_upload = overflow || x_tile + terrain->phase_x >= 64 ||
++                y_tile + terrain->phase_y >= 64;
++            if (!outside_upload && bg_view16(vram, engine, map_addr)) continue;
++            tile = terrain->layers[affine].tile(x_tile, y_tile);
++            if (!tile && !outside_upload) continue;
++            out.color[x] = 0;
++        } else if (world_map && (guest_x < 0 || guest_x >= 256)) {
 +            const int map_x = std::clamp(world_map->first_column + (final_x >> 11),
 +                                         0, kSonicMapWidth - 1);
 +            const int map_y = std::clamp(final_y >> 11, 0, kSonicMapHeight - 1);
@@ -1189,7 +1250,7 @@
          uint32_t tile_x =
              (static_cast<uint32_t>(final_x) >> 8u) & 7u;
          uint32_t tile_y =
-@@ -847,7 +890,8 @@
+@@ -847,7 +921,8 @@
                       int out_width,
                       const uint8_t* oam, const uint8_t* palette,
                       const NdsVramRendererView& vram,
@@ -1199,21 +1260,21 @@
      std::fill_n(out, out_width, Pixel{});
      if (obj_window) std::fill_n(obj_window, out_width, 0u);
      if (!(u.dispcnt&0x1000u)) return;
-@@ -868,8 +912,31 @@
+@@ -868,8 +943,31 @@
              int row=(line_y-sy)&0xFF;
              if (row>=bh) continue;
              int sx=static_cast<int16_t>(a1<<7)>>7;
 +            // The Boost HUD uses normal tiles and a double-size affine pulse.
 +            // Its palette and tile layout distinguish it from world objects.
-+            const unsigned hud_tile = a2 & 0x3ffu;
-+            const bool hud_meter = priority == 0 && (a2 >> 12) == 1 &&
-+                w == 32 && (sx == 1 || sx == -15) && sy >= 26 && sy <= 176 &&
-+                (hud_tile == 0x51 || hud_tile == 0x53 || hud_tile == 0x55 ||
-+                 hud_tile == 0x5d || hud_tile == 0x65);
-+            const bool hud_pulse = affine && sx == -15 && w == 32 && h == 8 && priority == 0;
-+            const bool hud_counter = priority == 0 && (a2 >> 12) == 1 &&
-+                sx >= -4 && sx <= 55 && (sy <= 7 || (sy >= 170 && sy <= 183));
-+            const bool left_hud = hud_meter || hud_pulse || hud_counter;
++            // The HUD is written before the stage sprites. Tile indices
++            // differ among stages and between the normal and pulsing meter.
++            const bool hud_sprite = boost_margin >= 0 && n < 32 &&
++                priority == 0 && (a2 >> 12) == 1;
++            const bool hud_meter = hud_sprite && w == 32 &&
++                (sx == 1 || (affine && sx == -15)) && sy >= 26 && sy < 170;
++            const bool hud_counter = hud_sprite && sx >= -4 && sx <= 55 &&
++                (sy <= 7 || (sy >= 170 && sy <= 183));
++            const bool left_hud = hud_meter || hud_counter;
 +            const bool scaled = expand_affine && affine && !left_hud;
 +            const auto floor_div = [](int position, int divisor) {
 +                return position >= 0 ? position / divisor : (position - divisor + 1) / divisor;
@@ -1232,7 +1293,7 @@
                  const int extra = (out_width - 256) / 2;
                  if (engine == 0 && g_adaptive_hud_anchor) {
                      const int center = sx + bw / 2;
-@@ -890,7 +957,7 @@
+@@ -890,7 +988,7 @@
                      output_sx = sx + extra;
                  }
              }
@@ -1241,7 +1302,7 @@
              const int mode=(a0>>10)&3;
              if (mode==2 && !obj_window) continue;
              const bool color256=a0&0x2000u;
-@@ -961,11 +1028,13 @@
+@@ -961,11 +1059,13 @@
                  }
                  continue;
              }
@@ -1258,7 +1319,7 @@
                      if(px<0||px>=w||py<0||py>=h) continue;
                  }else{
                      px=(a1&0x1000u)?w-1-dx:dx;
-@@ -1063,6 +1132,9 @@
+@@ -1063,6 +1163,9 @@
  struct LineScratch {
      std::array<BgLine, 4> bg_lines{};
      std::array<uint32_t, 256> comp6{};
@@ -1268,7 +1329,7 @@
      std::array<Pixel, 256> obj{};
      std::array<uint8_t, 256> obj_window{};
      // Profiling accumulators, merged into the module counters at a drain so
-@@ -1094,7 +1166,10 @@
+@@ -1094,7 +1197,11 @@
      bool engine_active[2]{};
      bool bg0_3d = false;
      bool pc_raster = false;
@@ -1276,10 +1337,11 @@
      uint8_t menu_foreground_layers = 0;
 +    SonicPanorama panorama;
 +    const SonicWorldMap* world_map;
++    const SonicStageTerrain* terrain;
      bool cap = false;
      uint32_t capw = 0;
      uint8_t direct_class = 0;
-@@ -1193,13 +1268,37 @@
+@@ -1193,13 +1300,38 @@
                     const uint8_t* oam, const NdsVramRendererView& vram,
                     const uint32_t* line3d, bool bg0_3d, uint32_t* out,
                     LineScratch& sc, PcRasterLayers* layers,
@@ -1290,7 +1352,8 @@
 +                   int width = 256, bool reuse_backgrounds = false,
 +                   NdsSonicPanorama panorama = NdsSonicPanorama::None,
 +                   bool options_front = false, int visible_width = 256,
-+                   const SonicWorldMap* world_map = nullptr) {
++                   const SonicWorldMap* world_map = nullptr,
++                   const SonicStageTerrain* terrain = nullptr) {
 +    const bool wide = width > 256;
 +    const bool scene = panorama != NdsSonicPanorama::None;
 +    const int overscan = (width - 256) / 2;
@@ -1322,7 +1385,7 @@
      if (profiling()) {
          sc.obj_ns += static_cast<uint64_t>(
              std::chrono::duration_cast<std::chrono::nanoseconds>(
-@@ -1210,38 +1309,112 @@
+@@ -1210,40 +1342,133 @@
      std::array<BgLine, 4>& bg_lines = sc.bg_lines;
      size_t bg_count = 0;
      int active_bgs[4];
@@ -1360,6 +1423,16 @@
 +                                     panorama == NdsSonicPanorama::WorldMap && bg == 3 ? world_map : nullptr);
 +        }
 +    }
++    if (terrain) {
++        const int edge = ((width - 256) * 256 + 2 * width - 1) / (2 * width);
++        for (size_t i = 0; i < bg_count; ++i) {
++            const int bg = active_bgs[i];
++            if (bg >= 2 && terrain->layers[bg - 2].matches_vram &&
++                (u.bgcnt[bg] & 0xc080u) == 0x8000u && bg_kind(u, bg) == BgKind::Extended)
++                decode_extended_line(u, engine, bg, y, palette, vram, bg_lines[i], 0, 256,
++                                     nullptr, terrain, edge);
++        }
++    }
      const uint8_t prio3d = static_cast<uint8_t>(u.bgcnt[0] & 3u);
 +    const bool fixed_bg0 = bg_kind(u, 0) == BgKind::Text;
      auto ahead = [](const Pixel& a, const Pixel& b) {
@@ -1373,6 +1446,14 @@
 +    };
 +    const bool anchor_scene_left = panorama == NdsSonicPanorama::Options ||
 +                                   panorama == NdsSonicPanorama::MainMenu;
++    uint32_t map_tint = 0;
++    if (panorama == NdsSonicPanorama::WorldMap && line3d && u.bldcnt == 0x1841u) {
++        // This map blends a flat 3D quad over the tiles. Both native
++        // edges have identical coverage on the rows spanned by the quad.
++        const uint32_t left = line3d[overscan + 5];
++        const uint32_t right = line3d[overscan + 250];
++        if (left == right && ((left >> 24) & 31u)) map_tint = left;
++    }
 +    for (int x = 0; x < width; ++x) {
 +        const int hud_x = x - (anchor_scene_left ? object_origin : overscan);
 +        const int guest_x = scene ? std::clamp(hud_x, 0, 255) : wide ? x * 256 / width : x;
@@ -1443,12 +1524,98 @@
 +                if (rail.valid) push(rail);
 +            }
 +        }
++        const bool extend_map_tint = outside && map_tint && !(line3d[x] & 0x1f000000u);
 +        if (layers && x >= crop && x < crop + visible_width) {
 +            const size_t offset = (y * visible_width + x - crop) * 2u;
              const uint32_t flags = (window_mask & 0x20u ? 128u : 0u) |
-                                    (window_mask & 1u ? 64u : 0u);
+-                                   (window_mask & 1u ? 64u : 0u);
++                                   (!extend_map_tint && (window_mask & 1u) ? 64u : 0u);
              auto meta = [flags](const Pixel& p) {
-@@ -1737,6 +1910,19 @@
+                 return flags | p.target | (uint32_t{p.alpha} << 8) |
+                        (uint32_t{p.priority} << 16) | (uint32_t{p.order} << 24);
+@@ -1254,7 +1479,7 @@
+             layers->below[offset + 1] = meta(below);
+         }
+         if (bg0_3d && line3d && (window_mask & 0x01u)) {
+-            const uint32_t c3 = line3d[x];
++            const uint32_t c3 = extend_map_tint ? map_tint : line3d[x];
+             const uint8_t a3 = static_cast<uint8_t>((c3 >> 24) & 0x1Fu);
+             // alpha 0 = fully transparent; the layer competes at BG0's
+             // priority and order (melonDS DrawBG_3D).
+@@ -1731,12 +1956,92 @@
+ // write could change is captured here, and the two pieces of renderer-owned
+ // mutable state -- the BG2/BG3 affine accumulators and the DISPCAPCNT enable
+ // latch -- are advanced here and nowhere else.
++void snapshot_sonic_stage_terrain(SonicStageTerrain& out, const Unit& unit,
++                                  const NdsVramRendererView& vram) {
++    constexpr uint32_t camera = 0x0236aad8u;
++    constexpr uint32_t ram_first = 0x02000000u;
++    constexpr uint32_t ram_end = 0x02400000u;
++    struct {
++        int32_t x, y;
++    } position{};
++    std::array<int16_t, 2> offset{};
++    std::array<uint32_t, 3> maps{};
++    const auto copy = [](uint32_t address, auto& value) {
++        return bus_debug_copy(9, address, reinterpret_cast<uint8_t*>(&value), sizeof(value));
++    };
++    if (!copy(camera + 4u, position) || !copy(camera + 0x18u, offset) ||
++        !copy(camera + 0x130u, maps)) {
++        for (auto& layer : out.layers) layer.matches_vram = false;
++        return;
++    }
++    const int first_x = ((position.x >> 8) + offset[0]) >> 3;
++    const int first_y = ((position.y >> 8) + offset[1]) >> 3;
++    const uint32_t atlas = maps[0];
++    out.phase_x = first_x & 7;
++    out.phase_y = first_y & 7;
++    for (int plane = 0; plane < 2; ++plane) {
++        auto& layer = out.layers[plane];
++        layer.matches_vram = false;
++        const uint32_t layout = maps[plane + 1];
++        if (atlas < ram_first || atlas > ram_end - 128u ||
++            layout < ram_first || layout > ram_end - 4u) continue;
++        std::array<uint16_t, 2> dims{};
++        if (!copy(layout, dims)) continue;
++        const int cols = dims[0], rows = dims[1];
++        if (cols <= 0 || rows <= 0 || cols > 1024 || rows > 1024 ||
++            static_cast<uint32_t>(cols * rows) * 2u > ram_end - layout - 4u) continue;
++
++        layer.entries.fill(0);
++        const int block_x = first_x >> 3, block_y = first_y >> 3;
++        std::array<uint16_t, 64> block{};
++        for (int by = std::max(0, block_y); by < std::min(rows, block_y + 10); ++by) {
++            for (int bx = std::max(0, block_x); bx < std::min(cols, block_x + 10); ++bx) {
++                const int x = bx * 8 - first_x, y = by * 8 - first_y;
++                const int start_x = std::max(0, -x), end_x = std::min(8, out.size - x);
++                const int start_y = std::max(0, -y), end_y = std::min(8, out.size - y);
++                if (start_x >= end_x || start_y >= end_y) continue;
++                uint16_t id = 0;
++                if (!copy(layout + 4u + static_cast<uint32_t>(by * cols + bx) * 2u, id)) continue;
++                const uint32_t tile_block = atlas + uint32_t{id} * 128u;
++                if (!id || tile_block > ram_end - sizeof(block)) continue;
++                if (!copy(tile_block, block)) continue;
++                for (int r = start_y; r < end_y; ++r)
++                    std::copy_n(block.data() + r * 8 + start_x, end_x - start_x,
++                                layer.entries.data() + (y + r) * out.size + x + start_x);
++            }
++        }
++        // Check the loaded window before using its extension. Cutscenes and
++        // saved states can temporarily have a different affine map in VRAM.
++        const uint32_t map_base = ((unit.bgcnt[plane + 2] & 0x1f00u) << 3u) +
++                                  ((unit.dispcnt & 0x38000000u) >> 11u);
++        int matches = 0;
++        for (int y : {2, 7, 13, 19, 25}) {
++            for (int x : {7, 13, 19, 25, 31})
++                matches += layer.tile(x, y) == bg_view16(vram, 0, map_base + (y * 64 + x) * 2u);
++        }
++        layer.matches_vram = matches >= 22;
++    }
++}
++
+ void latch_line(int y, LineJob& job) {
+     const bool engine_a_on_top = (nds_powercontrol9() & 0x8000u) != 0;
+     job.y = y;
      job.buffer = static_cast<uint32_t>(g_front ^ 1);
      job.line3d = nullptr;
      job.menu_foreground_layers = g_menu_foreground_layers;
@@ -1468,7 +1635,7 @@
      // Rush can capture its 3D player into OBJ textures, so BG0's 3D flag
      // is not a reliable indicator. Follow the main engine's physical LCD.
      g_present_main_route.record(job.buffer,g_unit[0].dispcnt,engine_a_on_top);
-@@ -1749,6 +1935,30 @@
+@@ -1749,6 +2054,30 @@
          job.oam[e] = nds_vram_renderer_oam(e);
          job.vram[e] = nds_vram_renderer_view(e);
      }
@@ -1499,17 +1666,24 @@
      job.engine_active[0] = !g_direct_frame_active;
      job.engine_active[1] = true;
 
-@@ -1775,6 +1985,9 @@
+@@ -1775,6 +2104,16 @@
                   (job.unit[0].dispcnt & 0x100u) != 0;
  
      sonic_capture_camera_gap(job);
 +    job.sonic_wide_width = nds_gpu3d_guest_wide_projection() ? nds_gpu3d_output_width() : 0u;
 +    if (job.sonic_wide_width <= 256u) job.sonic_wide_width = 0;
++    job.terrain = nullptr;
++    if (job.sonic_wide_width && job.vram[0] &&
++        job.panorama.mode == NdsSonicPanorama::Gameplay) {
++        auto& terrain = g_sonic_stage_terrain[job.buffer];
++        if (y == 0) snapshot_sonic_stage_terrain(terrain, job.unit[0], *job.vram[0]);
++        job.terrain = &terrain;
++    }
 +    if (y == 0) g_sonic_stage_width[job.buffer] = job.sonic_wide_width;
  
      const bool direct_3d = job.engine_active[0] && !line_forceblank(job, 0) &&
          job.bg0_3d && ((job.unit[0].dispcnt >> 16) & 3u) == 1u;
-@@ -1788,6 +2001,9 @@
+@@ -1788,6 +2127,9 @@
          config[2] = (1u + job.screen[0]) | (uint32_t{nds_gpu3d_render_xpos()} << 8) |
                      (uint32_t{u.bgcnt[0] & 3u} << 24);
          config[3] = u.eva | (uint32_t{u.evb} << 8) | (uint32_t{u.evy} << 16);
@@ -1519,7 +1693,7 @@
      }
  
      // The 3D line and the wide-3D snapshot are pulled here, in scanline order,
-@@ -1840,16 +2056,92 @@
+@@ -1840,16 +2182,102 @@
      }
  }
  
@@ -1548,7 +1722,8 @@
 +    compose_line6(0, job.y, u, job.palette[0], job.oam[0], *job.vram[0],
 +                  line3d, job.bg0_3d, sc.wide_comp6.data(), sc,
 +                  job.pc_raster ? &g_pc_wide_layers[job.buffer] : nullptr, nullptr, 0,
-+                  width, shared_backgrounds, NdsSonicPanorama::None, false, job.panorama.width);
++                  width, shared_backgrounds, NdsSonicPanorama::None, false, job.panorama.width,
++                  nullptr, job.terrain);
 +    const uint32_t mode = u.master_bright >> 14;
 +    const uint32_t intensity = std::min<uint32_t>(16, u.master_bright & 31u);
 +    for (int x = 0; x < width; ++x) {
@@ -1569,6 +1744,15 @@
 +    const auto& u = job.unit[engine];
 +    const auto* native = g_fb[job.buffer][lcd].data() + job.y * 256;
 +    const bool options_front = frame.mode == NdsSonicPanorama::Options && lcd == 1;
++    if (frame.mode == NdsSonicPanorama::Fixed && native[0] == native[255]) {
++        const unsigned value = native[0] & 255u;
++        if ((native[0] & 0xffffffu) == value * 0x010101u) {
++            // Publisher and loading mattes cover every column while the
++            // logo and other fixed art remain at the original scale.
++            place_native_sonic_line(dst, frame.width, native);
++            return;
++        }
++    }
 +    if (!job.engine_active[engine] || line_forceblank(job, engine) || !job.vram[engine] ||
 +        ((u.dispcnt >> 16) & (engine ? 1u : 3u)) != 1u) {
 +        if (options_front) std::fill_n(dst, frame.width, 0u);
@@ -1612,7 +1796,7 @@
      const auto finish = std::chrono::steady_clock::now();
      sc.render_ns += ns_since(start, finish);
      const uint64_t engine_a_ns = ns_since(start, middle);
-@@ -2169,6 +2461,8 @@
+@@ -2169,6 +2597,8 @@
      drain_pool(NDS_GPU2D_FENCE_FRAME);
      g_unit={};
      for (auto& layers : g_pc_layers) layers.scanlines.fill(0);
@@ -1621,7 +1805,7 @@
      g_main_displayed_3d[0] = g_main_displayed_3d[1] = false;
      g_front = 0;
      g_present_main_route={};
-@@ -2224,6 +2518,7 @@
+@@ -2224,6 +2654,7 @@
      for (auto& frame : g_wide_3d_frame) frame.fill(0u);
      for (auto& frame : g_wide_3d_attr_frame) frame.fill(0u);
      g_wide_3d_width.fill(0u);
@@ -1629,7 +1813,7 @@
      for (auto& frame : g_direct_object_frame) frame.fill(0u);
  }
  void nds_gpu2d_stop(){
-@@ -2336,6 +2631,8 @@
+@@ -2336,6 +2767,8 @@
      g_front = in.front;
      for (auto& rows : g_menu_foreground_rows) rows.fill(false);
      for (auto& layers : g_pc_layers) layers.scanlines.fill(0);
@@ -1638,7 +1822,7 @@
      g_main_displayed_3d[0] = g_main_displayed_3d[1] = false;
      g_present_main_route={};
      g_sonic_camera_gap[0].height = g_sonic_camera_gap[1].height = 0;
-@@ -2363,6 +2660,7 @@
+@@ -2363,6 +2796,7 @@
      for (auto& frame : g_wide_3d_frame) frame.fill(0u);
      for (auto& frame : g_wide_3d_attr_frame) frame.fill(0u);
      g_wide_3d_width.fill(0u);
@@ -1646,7 +1830,7 @@
      for (auto& frame : g_direct_object_frame) frame.fill(0u);
      return true;
  }
-@@ -2502,6 +2800,7 @@
+@@ -2502,6 +2936,7 @@
      g_present_main_route.published(g_front);
      g_sonic_camera_gap[g_front ^ 1].height = 0;
      g_pc_layers[g_front ^ 1].scanlines.fill(0);
@@ -1654,7 +1838,7 @@
      g_menu_foreground_rows[g_front ^ 1].fill(false);
      g_main_displayed_3d[g_front ^ 1] = false;
  }
-@@ -2514,12 +2813,14 @@
+@@ -2514,12 +2949,14 @@
      return configured_3d || g_main_displayed_3d[g_front ^ 1];
  }
  
@@ -1672,7 +1856,7 @@
          return true;
      }
      return false;
-@@ -2664,6 +2965,8 @@
+@@ -2664,6 +3101,8 @@
      int hud_bgs[3]{};
      size_t hud_bg_count = 0;
      bool snapshot_matches = false;
@@ -1681,7 +1865,7 @@
      bool emit_hd = false;
      uint32_t front = 0;
  };
-@@ -2697,10 +3000,19 @@
+@@ -2697,10 +3136,19 @@
      auto& hud_bg_lines = sc.hud_bg_lines;
      (void)extra;
      render_obj_line(u, 0, y, obj.data(), output_width,
@@ -1705,7 +1889,7 @@
      const uint32_t* const line3d = snapshot_matches
          ? g_wide_3d_frame[c.front].data() +
                static_cast<size_t>(y) * output_width
-@@ -2821,17 +3133,14 @@
+@@ -2821,17 +3269,14 @@
          const uint8_t window_mask = nds_gpu2d_window_mask(
              window_state, window_x, static_cast<uint8_t>(y),
              obj_window[x] != 0u);
@@ -1731,7 +1915,7 @@
          }
          if (obj[x].valid && (window_mask & 0x10u)) push(obj[x]);
          if (emit_hd) {
-@@ -3027,7 +3336,55 @@
+@@ -3027,7 +3472,55 @@
  
  }  // namespace
  
@@ -1787,7 +1971,7 @@
      drain_pool(NDS_GPU2D_FENCE_PRESENT);
      const uint32_t* native = nds_gpu2d_framebuffer(screen);
      const bool engine_a_on_top = (nds_powercontrol9() & 0x8000u) != 0;
-@@ -3053,8 +3410,12 @@
+@@ -3053,8 +3546,12 @@
      // Native-width composite centred in the adaptive window. Every reason is
      // counted so a pillarboxed title can be diagnosed from the live counters
      // (frontend_stats / profile) instead of by guessing.
@@ -1801,7 +1985,7 @@
          for (int y = 0; y < 192; ++y)
              std::copy_n(native + y * 256, 256,
                          adaptive.data() + y * output_width + extra);
-@@ -3109,7 +3470,7 @@
+@@ -3109,7 +3606,7 @@
          reject = NDS_GPU2D_ADAPTIVE_DISPLAY_MODE;
      else if (!bg0_3d)
          reject = NDS_GPU2D_ADAPTIVE_NO_BG0_3D;
@@ -1810,7 +1994,7 @@
          reject = NDS_GPU2D_ADAPTIVE_HUD_BG;
      else if (nds_gpu3d_render_xpos() != 0u)
          reject = NDS_GPU2D_ADAPTIVE_RENDER_XPOS;
-@@ -3172,6 +3533,8 @@
+@@ -3172,6 +3669,8 @@
      ctx.hud_bgs[2] = hud_bgs[2];
      ctx.hud_bg_count = hud_bg_count;
      ctx.snapshot_matches = snapshot_matches;

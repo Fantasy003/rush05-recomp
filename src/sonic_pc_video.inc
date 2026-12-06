@@ -72,6 +72,8 @@ SonicScene sonic_current_scene(uint32_t* scene_work = nullptr) {
     bool stage_intro = false;
     bool boss_epilogue = false;
     bool zone_dialog = false;
+    bool zone_pause = false;
+    uint32_t world_map_work = 0;
     SonicScene special_scene = SonicScene::Other;
     SonicScene overlay_scene = SonicScene::Other;
     uint32_t overlay_work = 0;
@@ -131,14 +133,23 @@ SonicScene sonic_current_scene(uint32_t* scene_work = nullptr) {
                 return match->scene;
             }
             if (active && (match->scene == SonicScene::ZoneActSelect ||
-                match->scene == SonicScene::ZonePause || match->scene == SonicScene::Options))
+                match->scene == SonicScene::Options))
                 return match->scene;
             if (match->scene == SonicScene::Options) continue;
+            if (match->scene == SonicScene::ZonePause) {
+                zone_pause |= active;
+                continue;
+            }
+            if (match->scene == SonicScene::ZoneMap) world_map_work = data;
             if (overlay_scene == SonicScene::Other) {
                 overlay_scene = match->scene;
                 overlay_work = data;
             }
         }
+    }
+    if (zone_pause) {
+        if (scene_work) *scene_work = world_map_work;
+        return SonicScene::ZonePause;
     }
     if (overlay_scene != SonicScene::Other) {
         if (scene_work) *scene_work = overlay_work;
@@ -953,7 +964,8 @@ bool sonic_upload_pc_raster(FrontendPresentation& p, int screen, int lcd,
 #endif
         // Reduce the synchronous GL-to-SDL transfer before stepping down
         // the 3D raster itself. Resolve with a uniform reduction to preserve aspect.
-        if (p.pc_governor_stage >= 1 && size[1] > 1080) {
+        const bool wide_readback = width > kScreenWidth && !p.pc_gl_context;
+        if ((p.pc_governor_stage >= 1 || wide_readback) && size[1] > 1080) {
             size[0] = std::max(width, size[0] * 1080 / size[1]);
             size[1] = 1080;
         }
