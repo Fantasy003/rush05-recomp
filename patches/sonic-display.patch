@@ -1,15 +1,91 @@
 --- a/runner/src/frontend.cpp
 +++ b/runner/src/frontend.cpp
-@@ -1115,6 +1115,8 @@
+@@ -280,6 +280,8 @@
+     return g_sonic_pc.border == 0 ? 0 : 4;
+ }
+ SonicScreenLayout g_sonic_screen_layout;
++SonicScreenRect g_sonic_touch_view;
++bool g_sonic_touch_covers_canvas = false;
+ SonicScreenRect g_sonic_title_button;
+ constexpr SonicScreenRect kSonicTitlePromptSource{40, 79, 176, 26};
+ int g_sonic_main_screen=-1;
+@@ -445,7 +447,7 @@
+             key, 0};
+ }
+ 
+-// ── Gamepad bindings for Prime Controls actions ─────────────────────────
++// â”€â”€ Gamepad bindings for Prime Controls actions â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+ enum class MphPadInputKind : uint8_t {
+     None,
+     Button,
+@@ -689,7 +691,7 @@
+ // Playback starts only once kAudioStartFrames (~1.5 s) are queued. The cold
+ // boot's frames ~5-131 emulate below real time with a measured cumulative
+ // production deficit of up to ~1.15 s; prebuffering more than that rides the
+-// whole window out with zero gaps — the stream stays bit-exact, only the
++// whole window out with zero gaps â€” the stream stays bit-exact, only the
+ // initial latency is higher. The bounded drain (see drain_audio) then glides
+ // the queue back down to the ~63 ms steady-state target over a couple of
+ // seconds without ever freezing video, well before the Health & Safety
+@@ -719,7 +721,7 @@
+ // ring-buffer callback below does, but the stream "get" callback carries the
+ // same fact: additional_amount is how many more bytes the device needs beyond
+ // what is already queued to satisfy this pull. A nonzero value while playback
+-// is running is exactly the SDL2 path's `take < requested` condition — the
++// is running is exactly the SDL2 path's `take < requested` condition â€” the
+ // device ran dry. Without this the underrun counter would be permanently zero
+ // under SDL3 and NDS_FRONTEND_REQUIRE_AUDIO would assert nothing.
+ // Runs on the audio thread; `underruns` is atomic for that reason.
+@@ -918,20 +920,23 @@
+ void set_touch_from_mouse(float x, float y, bool down,
+                           NdsScreenLayout layout, int logical_width) {
+     // Coordinates are expected in the renderer's logical DS-space.
+-    const auto& rect = g_sonic_screen_layout.lcd[1];
++    const auto& rect = g_sonic_touch_view;
+     const bool shared_window = layout != NdsScreenLayout::Separate;
+     const float bottom_origin = shared_window ? rect.y : 0;
+-    const float left = shared_window ? rect.x + (rect.w - kScreenWidth) / 2
+-                                     : (logical_width - kScreenWidth) / 2;
+-    if (!down || x < left || x >= left + kScreenWidth ||
+-        y < bottom_origin || y >= bottom_origin + kScreenHeight) {
++    const int width = !shared_window ? kScreenWidth :
++        g_sonic_touch_covers_canvas ? rect.w : std::min(rect.w, kScreenWidth);
++    const int height = shared_window ? rect.h : kScreenHeight;
++    const float left = shared_window ? rect.x + (rect.w - width) / 2.0f
++                                     : (logical_width - kScreenWidth) / 2.0f;
++    if (!down || width <= 0 || height <= 0 || x < left || x >= left + width ||
++        y < bottom_origin || y >= bottom_origin + height) {
+         nds_set_touch(0, 0, false);
+         return;
+     }
+     const auto touch_x = static_cast<uint16_t>(std::clamp<int>(
+-        static_cast<int>(x - left), 0, kScreenWidth - 1));
++        static_cast<int>((x - left) * kScreenWidth / width), 0, kScreenWidth - 1));
+     const auto touch_y = static_cast<uint16_t>(std::clamp<int>(
+-        static_cast<int>(y - bottom_origin), 0, kScreenHeight - 1));
++        static_cast<int>((y - bottom_origin) * kScreenHeight / height), 0, kScreenHeight - 1));
+     nds_set_touch(touch_x, touch_y, true);
+ }
+ 
+@@ -1004,7 +1009,7 @@
+     // before emulating another frame. pace_floor is the current allowance:
+     // kAudioQueueFrames in steady state, temporarily higher right after the
+     // boot prebuffer (the caller decays it a fixed step per frame). The sleep
+-    // only stops the queue RISING above the floor — it never forces the queue
++    // only stops the queue RISING above the floor â€” it never forces the queue
+     // down while the emulator is running behind, so a slow stretch spends the
+     // buffered runway instead of having it slept away.
+     uint32_t queued = audio_queue_count(device, queue);
+@@ -1115,6 +1120,8 @@
  }
  
  #include "sonic_pc_menu.inc"
-+SDL_Rect g_sonic_options_entry{};
++SDL_Rect g_sonic_options_entry{}, g_sonic_options_back{};
 +SDL_WindowID g_sonic_options_window = 0;
  
  bool sonic_menu_action_input(SonicMenuAction action, RecompRuntimeUiInput* input) {
      if (!input || action == SonicMenuAction::Count) return false;
-@@ -1147,21 +1149,33 @@
+@@ -1147,21 +1154,33 @@
      return sonic_menu_action_input(sonic_pc_menu_button_action(button), input);
  }
  
@@ -58,7 +134,7 @@
  }
  
  // Sparse native LCD samples reject double images around moving objects
-@@ -1242,6 +1256,7 @@
+@@ -1242,6 +1261,7 @@
      bool raster_failure_logged = false;
      bool raster_success_logged = false;
      int pc_raster_preset = 0;
@@ -66,7 +142,7 @@
      uint8_t pc_governor_stage = 0;
      std::vector<uint32_t> edge_pixels;
      struct {
-@@ -1873,11 +1888,10 @@
+@@ -1873,11 +1893,10 @@
          uint8_t stage) {
      const uint8_t target_scale =
          stage >= 2u ? 1u : options.internal_resolution;
@@ -81,7 +157,7 @@
          if (wanted != presentation.pc_raster_preset) {
              if (!sonic_apply_internal_resolution(wanted, presentation.pc_raster_preset, presentation))
                  return false;
-@@ -2447,8 +2461,6 @@
+@@ -2447,8 +2466,6 @@
          ticks.draw += gl_ticks.draw;
          ticks.swap += gl_ticks.swap;
          ++ticks.native_presents;
@@ -90,7 +166,7 @@
          uint64_t start = SDL_GetPerformanceCounter();
          SDL_UpdateTexture(presentation.textures[1], nullptr, bottom_pixels,
                            bottom_width * sizeof(uint32_t));
-@@ -2473,7 +2485,7 @@
+@@ -2473,7 +2490,7 @@
      }
      g_sonic_main_screen=nds_gpu2d_presented_main_screen();
      g_sonic_player_active = view.player;
@@ -99,7 +175,7 @@
      const bool menu_open = runtime_ui && recomp_runtime_ui_is_open(runtime_ui);
      const bool stack_screens = view.stack_screens;
      const int focus = view.focus;
-@@ -2493,18 +2505,53 @@
+@@ -2493,18 +2510,48 @@
              presentation.monitor_lcds = monitors;
          }
      }
@@ -108,6 +184,7 @@
 -        bottom_pixels = runtime_menu_overlay(runtime_ui, bottom_pixels, bottom_width, kScreenHeight);
 -    else
 -        top_pixels = runtime_menu_overlay(runtime_ui, top_pixels, top_width, kScreenHeight);
++    const bool shared_options = view.native_options && !presentation.separate && g_sonic_pc.screen_mode;
 +    const bool settings_page = view.native_options && menu_open;
 +    if (settings_page) {
 +        // The PC page replaces the right-hand LCD contents in the Options scene.
@@ -129,7 +206,7 @@
 +        top_width, bottom_width, kScreenHeight, sonic_frame_padding(), focus,
 +        fit && !stack_screens, view.horizontal_screens);
 +    const bool single_canvas = !presentation.separate && g_sonic_pc.screen_mode;
-+    const int pad = sonic_frame_padding();
++    const int pad = single_canvas && fit ? 0 : sonic_frame_padding();
 +    if (single_canvas) {
 +        layout.width = kSonicAspectWidths[g_sonic_pc.aspect_mode];
 +        layout.height = kScreenHeight;
@@ -141,27 +218,21 @@
 +            // Keep the native image centered within the selected aspect.
 +            layout.lcd[focus] = {(layout.width - width) / 2, pad, width,
 +                                kScreenHeight - 2 * pad};
-+        } else {
-+            // Tails and the native menu or PC page share the same Options canvas.
-+            const int left_width = layout.width * 2 / 5;
-+            const int right_width = std::min(kScreenWidth, layout.width - left_width);
-+            const int left_height = left_width * 3 / 4;
-+            const int right_height = right_width * 3 / 4;
-+            layout.lcd = {{{0, (layout.height - left_height) / 2, left_width, left_height},
-+                           {layout.width - right_width, (layout.height - right_height) / 2,
-+                            right_width, right_height}}};
++        } else if (shared_options) {
++            layout.lcd = {{{0, 0, layout.width, layout.height},
++                           {layout.width - kScreenWidth, 0, kScreenWidth, kScreenHeight}}};
 +        }
 +    }
 +    // The resize constraint keeps the window at the chosen ratio. Stretch
 +    // presentation here only absorbs the rounding of 16:9 to 342 DS columns.
 +    const int ratio_width = !fit ? 4 : g_sonic_pc.aspect_mode == 1 ? 16 : 21;
 +    const int ratio_height = fit ? 9 : 3;
-+    layout.fill_output = single_canvas && g_sonic_pc.window_mode == 0 && output_height > 0 &&
++    layout.fill_output = single_canvas && output_height > 0 &&
 +        std::abs(output_width * ratio_height - output_height * ratio_width) <= ratio_width;
      if (!presentation.separate && (presentation.sonic_logical_width != layout.width ||
                                    presentation.sonic_logical_height != layout.height ||
                                    presentation.sonic_fills_output != layout.fill_output)) {
-@@ -2520,26 +2567,28 @@
+@@ -2520,26 +2567,31 @@
          presentation.sonic_fills_output = layout.fill_output;
      }
      if (presentation.separate) {
@@ -188,13 +259,24 @@
          if (focus >= 0 && !view.boss_hud) layout.lcd[1 - focus] = {};
      }
      g_sonic_screen_layout = layout;
++    g_sonic_touch_view = layout.lcd[1];
++    g_sonic_touch_covers_canvas = false;
      g_sonic_title_button = {};
 +    g_sonic_options_entry = {};
++    g_sonic_options_back = {};
 +    g_sonic_options_window = 0;
      const bool use_history = history_interval_ns != 0;
      if (use_history) {
          // A readback can occupy the main thread. Give a nearby display slot
-@@ -2580,8 +2629,7 @@
+@@ -2555,6 +2607,7 @@
+                                         !menu_open && !virtual_stylus_visible)
+             : nullptr;
+         bool menu_art_ready = false;
++        presentation.raster_ready[0] = presentation.raster_ready[1] = false;
+         if (view.menu_art) {
+             const auto* foreground = nds_gpu2d_menu_foreground();
+             if (foreground && !presentation.menu_foreground) {
+@@ -2580,8 +2633,7 @@
                  if (view.opening_art || view.special_intro_art) {
                      // The composited foreground owns raster slot 1. The logo uses
                      // its native texture, which must not reset that raster.
@@ -204,51 +286,159 @@
                  } else {
                      sonic_upload_screen(presentation, 1, 0, top_pixels,
                          top_width, smooth_edges && !view.character_art, false);
-@@ -2595,7 +2643,7 @@
-             sonic_upload_pc_raster(presentation, 1, 1, bottom_pixels, bottom_width, view.foreground_layers());
-         if (focus != 0 && !menu_art_ready)
+@@ -2592,10 +2644,18 @@
+             sonic_upload_screen(presentation, 0, 0, camera_pixels ? camera_pixels : top_pixels,
+                                 top_width, smooth_edges, !menu_open && !camera_pixels);
+         if (menu_art_ready && view.character_art)
+-            sonic_upload_pc_raster(presentation, 1, 1, bottom_pixels, bottom_width, view.foreground_layers());
+-        if (focus != 0 && !menu_art_ready)
++            sonic_upload_pc_raster(presentation, 1, 1, nds_gpu2d_framebuffer(1), kScreenWidth,
++                                   view.foreground_layers());
++        if (shared_options) {
++            sonic_upload_native_texture(presentation, 1, bottom_pixels, bottom_width);
++            SDL_SetTextureBlendMode(presentation.textures[1],
++                settings_page ? SDL_BLENDMODE_NONE : SDL_BLENDMODE_BLEND);
++        } else if (focus != 0 && !menu_art_ready) {
              sonic_upload_screen(presentation, 1, 1, camera_pixels ? camera_pixels : bottom_pixels,
 -                                bottom_width, smooth_edges, !menu_open && !camera_pixels);
 +                                bottom_width, smooth_edges, !menu_open && !camera_pixels && !view.special_stage_tap);
++            if (presentation.textures[1])
++                SDL_SetTextureBlendMode(presentation.textures[1], SDL_BLENDMODE_NONE);
++        }
          if (view.stage_ready_art) {
              const int art_lcd = 1 - focus;
              sonic_upload_screen(presentation, art_lcd, art_lcd,
-@@ -2631,6 +2679,34 @@
+@@ -2631,40 +2691,119 @@
          SDL_RenderClear(renderer);
          const SDL_Rect top_rect = sonic_screen_rect(0);
          const SDL_Rect bottom_rect = sonic_screen_rect(1);
-+        if (single_canvas) {
-+            // Extend screen-edge backdrop colors into unused canvas space.
-+            // Menu rows, characters and other foreground content keep their native scale.
-+            const int lcd = focus == 1 ? 1 : 0;
-+            auto* art = presentation.raster_ready[lcd] ? presentation.raster_textures[lcd] :
-+                presentation.edge_ready[lcd] ? presentation.edge_textures[lcd] :
-+                presentation.textures[lcd];
-+            if (focus == 1 && menu_art_ready) art = presentation.textures[1];
-+            float art_width = 0, art_height = 0;
-+            if (art && SDL_GetTextureSize(art, &art_width, &art_height)) {
-+                const auto& screen = focus == 0 ? top_rect : bottom_rect;
-+                if (focus < 0) {
-+                    const SDL_FRect source{art_width - 1, 0, 1, art_height};
-+                    const SDL_FRect dest{0, 0, float(layout.width), kScreenHeight};
-+                    SDL_RenderTexture(renderer, art, &source, &dest);
-+                } else if (screen.w < layout.width - 2 * pad) {
-+                    const float inner_height = float(layout.height - 2 * pad);
-+                    const SDL_FRect left{0, 0, 1, art_height};
-+                    const SDL_FRect right{art_width - 1, 0, 1, art_height};
-+                    const SDL_FRect dst_left{float(pad), float(pad),
-+                                           float(screen.x - pad), inner_height};
-+                    const SDL_FRect dst_right{float(screen.x + screen.w), float(pad),
-+                        float(layout.width - pad - screen.x - screen.w), inner_height};
-+                    SDL_RenderTexture(renderer, art, &left, &dst_left);
-+                    SDL_RenderTexture(renderer, art, &right, &dst_right);
+-        if (focus != 1) {
++        const SDL_Rect canvas{0, 0, layout.width, layout.height};
++        const auto cover = [&](SDL_Rect lcd) {
++            if (!single_canvas || !fit || lcd.w <= 0 || lcd.h <= 0 || lcd.w >= canvas.w - 2 * pad) return lcd;
++            // Some full-screen bitmaps have no drawable tiles outside their
++            // edges. Fill with a uniform zoom and crop, preserving proportions.
++            const int width = canvas.w - 2 * pad;
++            const int height = (lcd.h * width + lcd.w / 2) / lcd.w;
++            return SDL_Rect{pad, (canvas.h - height) / 2, width, height};
++        };
++        SDL_Rect menu_art_rect = menu_art_ready && top_width == layout.width
++            ? canvas : cover(bottom_rect);
++        if (menu_art_ready && !view.character_art && menu_art_rect.h > canvas.h)
++            menu_art_rect.y = canvas.h - menu_art_rect.h;
++        if (shared_options) {
++            render_screen(presentation, 0, canvas);
++            if (settings_page) {
++                const int width = std::min(224, layout.width * 3 / 5);
++                const int height = width * 3 / 4;
++                const SDL_Rect page{layout.width - width, (layout.height - height) / 2, width, height};
++                render_texture(renderer, presentation.textures[1], &page);
++                const auto* native = nds_gpu2d_framebuffer(1);
++                constexpr SDL_Rect source{15, 79, 33, 34};
++                if (!presentation.focus_panel)
++                    presentation.focus_panel = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
++                        SDL_TEXTUREACCESS_STREAMING, 240, 126);
++                const SDL_Rect upload{0, 0, source.w, source.h};
++                if (presentation.focus_panel && SDL_UpdateTexture(presentation.focus_panel, &upload,
++                        native + source.y * 256 + source.x, 256 * sizeof(uint32_t))) {
++                    const SDL_FRect src{0, 0, source.w, source.h};
++                    const SDL_FRect target{float(page.x - source.w - 4), 80, source.w, source.h};
++                    SDL_SetTextureBlendMode(presentation.focus_panel, SDL_BLENDMODE_NONE);
++                    SDL_RenderTexture(renderer, presentation.focus_panel, &src, &target);
++                    g_sonic_options_back = {int(target.x), int(target.y), source.w, source.h};
 +                }
++            } else if (bottom_width == layout.width) {
++                render_texture(renderer, presentation.textures[1], &canvas);
++                g_sonic_options_back = {bottom_rect.x + 15, 79, 34, 34};
 +            }
++            g_sonic_options_window = presentation.window_ids[0];
 +        }
-         if (focus != 1) {
++        if (focus != 1 && !shared_options) {
              sonic_draw_frame(renderer, top_rect);
-             auto image = top_rect;
-@@ -2675,7 +2751,7 @@
+-            auto image = top_rect;
++            auto image = view.stage_ready_art ? top_rect : cover(top_rect);
+             if (view.stage_ready_art) image.h -= 27;
+             render_screen(presentation, 0, image);
+         }
+-        if (focus != 0) {
++        if (focus != 0 && !shared_options) {
+             sonic_draw_frame(renderer, bottom_rect);
+             if (menu_art_ready && view.special_intro_art) {
+                 auto* foreground = presentation.raster_ready[1]
+                     ? presentation.raster_textures[1] : presentation.menu_foreground;
+                 sonic_draw_special_intro(renderer, presentation.textures[1], foreground, bottom_rect);
+             } else if (menu_art_ready && view.character_art) {
+-                // The selection prompt on the artwork LCD sits under the
+-                // touch controls in this layout. Crop it out of the backdrop.
++                // The artwork LCD has a separate instruction ribbon at y=149.
++                // Choose an aspect-correct crop above it for the backdrop.
++                const int height = std::min(144, 256 * canvas.h / canvas.w);
++                const int width = height * canvas.w / canvas.h;
++                const SDL_FRect source{float((256 - width) / 2), 0, float(width), float(height)};
++                const SDL_FRect destination{0, 0, float(canvas.w), float(canvas.h)};
+                 SDL_Texture* art = presentation.textures[1];
+-                const SDL_FRect source{0, 0, 256, 151};
+-                const SDL_FRect destination{float(bottom_rect.x), float(bottom_rect.y),
+-                                            float(bottom_rect.w), float(bottom_rect.h)};
+                 SDL_SetTextureColorMod(art, 190, 190, 190);
+                 SDL_RenderTexture(renderer, art, &source, &destination);
+                 SDL_SetTextureColorMod(art, 255, 255, 255);
++            } else if (menu_art_ready && !view.opening_art) {
++                render_texture(renderer, presentation.textures[1], &menu_art_rect);
+             } else if (menu_art_ready && view.opening_art) {
+                 render_texture(renderer, presentation.textures[1], &bottom_rect);
+             } else {
+-                auto image = bottom_rect;
++                auto image = view.stage_ready_art ? bottom_rect : cover(bottom_rect);
+                 if (view.stage_ready_art) image.h -= 27;
++                if (view.map_stats && image.w != bottom_rect.w) {
++                    // Keep the map's bottom-mounted Back control in view.
++                    image.y = canvas.h - image.h;
++                    g_sonic_touch_view = {image.x, image.y, image.w, image.h};
++                    g_sonic_touch_covers_canvas = true;
++                }
++                if (view.special_stage_tap && bottom_width > kScreenWidth) {
++                    // The Tap vignette can leave a transparent sliver at
++                    // either edge of the 3D viewport. Crop it uniformly.
++                    const auto blank = [&](int x) {
++                        unsigned dark = 0;
++                        for (int y = 4; y < kScreenHeight; y += 8)
++                            dark += (bottom_pixels[y * bottom_width + x] & 0x00ffffffu) == 0;
++                        return dark >= 20u;
++                    };
++                    int left = 0, right = 0;
++                    const int limit = bottom_width / 8;
++                    while (left < limit && blank(left)) ++left;
++                    while (right < limit && blank(bottom_width - 1 - right)) ++right;
++                    const int trim = std::max(left, right);
++                    if (trim) {
++                        const int visible = bottom_width - trim * 2;
++                        const int width = (image.w * bottom_width + visible - 1) / visible;
++                        const int height = (image.h * bottom_width + visible - 1) / visible;
++                        image = {(canvas.w - width) / 2, (canvas.h - height) / 2, width, height};
++                        const int native_width = kScreenWidth * width / bottom_width;
++                        g_sonic_touch_view = {image.x + (width - native_width) / 2,
++                            image.y, native_width, height};
++                        g_sonic_touch_covers_canvas = true;
++                    }
++                }
+                 render_screen(presentation, 1, image);
+             }
+             if (menu_art_ready && !view.special_intro_art) {
+                 SDL_Texture* foreground = (view.character_art || view.opening_art) &&
+                     presentation.raster_ready[1]
+                     ? presentation.raster_textures[1] : presentation.menu_foreground;
+-                render_texture(renderer, foreground, &bottom_rect);
++                auto foreground_rect = bottom_rect;
++                if (view.character_art && foreground_rect.w > kScreenWidth) {
++                    foreground_rect.x += (foreground_rect.w - kScreenWidth) / 2;
++                    foreground_rect.w = kScreenWidth;
++                }
++                render_texture(renderer, foreground, &foreground_rect);
+             }
+             if (virtual_stylus_visible)
+                 draw_virtual_stylus(renderer, bottom_rect, virtual_stylus_x, virtual_stylus_y);
+@@ -2675,7 +2814,7 @@
              const auto labels = sonic_stage_ready_labels(nds_gpu2d_framebuffer(1 - focus));
              if (!presentation.focus_panel) {
                  presentation.focus_panel = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
@@ -257,7 +447,7 @@
              }
              // Linear filtering can sample past the label rectangle. Initialize
              // a transparent pixel on every side of it in the shared texture.
-@@ -2699,16 +2775,66 @@
+@@ -2699,16 +2838,66 @@
                                          float(screen.w), 27};
              SDL_RenderTexture(renderer, art, &banner, &banner_dest);
          }
@@ -330,7 +520,7 @@
              const auto* pixels = nds_gpu2d_framebuffer(view.panel_lcd);
              const SDL_Rect region{0,0,crop.w,crop.h};
              const SDL_FRect sample{0,0,float(crop.w),float(crop.h)};
-@@ -2716,6 +2842,8 @@
+@@ -2716,6 +2905,8 @@
                      pixels + crop.y * 256 + crop.x, 256 * sizeof(uint32_t)))
                  SDL_RenderTexture(renderer, presentation.focus_panel, &sample, &dest);
          }
@@ -339,7 +529,7 @@
          if (view.title_prompt) {
              const auto& crop = kSonicTitlePromptSource;
              const auto* start_pixels = nds_gpu2d_framebuffer(1) + crop.y * 256 + crop.x;
-@@ -2749,7 +2877,7 @@
+@@ -2749,7 +2940,7 @@
                  }
                  if (!presentation.focus_panel)
                      presentation.focus_panel = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
@@ -348,7 +538,7 @@
                  const SDL_Rect region{0, 0, crop.w, crop.h};
                  if (presentation.focus_panel && SDL_UpdateTexture(presentation.focus_panel, &region,
                          button_pixels.data(), crop.w * sizeof(uint32_t))) {
-@@ -2820,6 +2948,8 @@
+@@ -2820,6 +3011,8 @@
  #endif
          if (lcd >= 0) {
              render_screen(presentation, monitor, screen_rect);
@@ -357,7 +547,7 @@
              if (lcd == 1 && virtual_stylus_visible)
                  draw_virtual_stylus(renderer, screen_rect, virtual_stylus_x, virtual_stylus_y);
              if (monitor == 0)
-@@ -2965,9 +3095,13 @@
+@@ -2965,9 +3158,13 @@
          static_cast<unsigned>(options.supersampling),
          static_cast<unsigned>(options.antialiasing),
          static_cast<unsigned>(options.internal_resolution));
@@ -374,7 +564,7 @@
      if (!nds_gpu3d_set_output_width(output_width)) {
          std::fprintf(stderr,
                       "[sdl] adaptive 3D width %u is unavailable\n",
-@@ -3007,19 +3141,22 @@
+@@ -3007,19 +3204,22 @@
      // something can consume them.
      nds_gpu2d_set_hd_emit(initial_internal_resolution > 1 &&
                            presentation.gl_top);
@@ -403,7 +593,7 @@
      } else if ((presentation.gl_top || options.adaptive_screens ||
                  options.internal_resolution > 1 ||
                  nds_gpu3d_renderer_policy() == NdsGpu3dRendererPolicy::Compute) &&
-@@ -3105,7 +3242,7 @@
+@@ -3105,7 +3305,7 @@
      std::fprintf(stderr,
          "[sdl] controls: gamepad=Player 1 | bottom mouse=touch | "
          "arrows=D-pad | Z=A X=B | A=Y S=X | Q=L W=R | "
@@ -412,7 +602,25 @@
          options.tab_turbo ? " | hold Tab=turbo" : "");
      if (options.relative_mouse_touch) {
          std::fprintf(stderr,
-@@ -3213,6 +3350,7 @@
+@@ -3192,6 +3392,7 @@
+     uint16_t controller_pressed = 0;
+     uint16_t mouse_pressed = 0;
+     unsigned title_start_frames = 0;
++    unsigned options_back_frames = 0;
+     uint16_t mph_prime_pressed = 0;
+     // Left analog stick mapped to the D-pad (movement in MPH, menus
+     // everywhere), kept separate from button-event state so a wobbling
+@@ -3201,7 +3402,8 @@
+         nds_set_key_mask(static_cast<uint16_t>(
+             0x0FFFu &
+             ~(keyboard_pressed | controller_pressed | mouse_pressed |
+-              mph_prime_pressed | stick_pressed | (title_start_frames ? 1u << 3 : 0u))));
++              mph_prime_pressed | stick_pressed | (title_start_frames ? 1u << 3 : 0u) |
++              (options_back_frames ? 1u << 1 : 0u))));
+     };
+     publish_keys();
+     nds_set_touch(0, 0, false);
+@@ -3213,6 +3415,7 @@
          return sonic_apply_pc_video(presentation, options, &previous);
      };
      runtime_menu_state.apply_internal_resolution = [&](int preset, int) {
@@ -420,7 +628,7 @@
          if (presentation.gl_top || options.adaptive_screens || options.internal_resolution != 1)
              return false;
          const int active_preset = presentation.pc_governor_stage >= 2u
-@@ -3220,6 +3358,7 @@
+@@ -3220,6 +3423,7 @@
          const bool applied = active_preset == presentation.pc_raster_preset ||
              sonic_apply_internal_resolution(active_preset, presentation.pc_raster_preset, presentation);
          if (applied) {
@@ -428,7 +636,7 @@
              presentation.pc_raster_preset = active_preset;
              for (int screen = 0; screen < 2; ++screen) {
                  if (presentation.raster_textures[screen]) SDL_DestroyTexture(presentation.raster_textures[screen]);
-@@ -3239,8 +3378,7 @@
+@@ -3239,8 +3443,7 @@
      g_sonic_menu=&runtime_menu_state;
      runtime_menu_state.items = sonic_build_menu_items();
      RecompRuntimeUiConfig runtime_menu_config{};
@@ -438,7 +646,7 @@
      runtime_menu_config.navigation_help = g_sonic_menu_help;
      runtime_menu_config.text_edit_help = g_sonic_text_help;
      runtime_menu_config.items = runtime_menu_state.items.data();
-@@ -3260,6 +3398,7 @@
+@@ -3260,6 +3463,7 @@
      RecompRuntimeUi* runtime_ui =
          recomp_runtime_ui_create(&runtime_menu_config);
      runtime_menu_state.ui=runtime_ui;
@@ -446,7 +654,16 @@
      if (!runtime_ui) { std::fprintf(stderr, "[sdl] runtime menu unavailable\n"); }
      bool compute_failed = false;
      bool mouse_down = false;
-@@ -3620,8 +3759,8 @@
+@@ -3276,7 +3480,7 @@
+     MphTouchSequence mph_touch_sequence{};
+     float mph_virtual_x = 128.0f;
+     float mph_virtual_y = 96.0f;
+-    // ── Gamepad dual-stick state ──────────────────────────────────────────
++    // â”€â”€ Gamepad dual-stick state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+     // Right stick + triggers drive Prime Controls camera aim and fire,
+     // engaging while used and idling back out so the touchscreen and menus
+     // keep working when the sticks rest.
+@@ -3620,8 +3824,8 @@
      uint32_t audio_min_queue = std::numeric_limits<uint32_t>::max();
      uint32_t audio_max_queue = 0;
      bool sonic_menu_paused=false;
@@ -456,7 +673,7 @@
      const bool camera_supported = options.savestate_rom_sha1 ==
          "bc617530bb9b6e4179f2e54d7816c38676812dde";
      uint64_t host_key_presses = 0;
-@@ -4002,13 +4141,19 @@
+@@ -4002,13 +4206,19 @@
                  RecompRuntimeUiInput menu_input{};
                  const SDL_Scancode scancode = sdl_event_scancode(event);
                  const bool was_open = runtime_menu_open();
@@ -477,7 +694,7 @@
                      recomp_runtime_ui_handle_input(
                          runtime_ui, menu_input, event.type == SDL_KEYDOWN,
                          event.key.repeat)) {
-@@ -4076,7 +4221,6 @@
+@@ -4076,7 +4286,6 @@
                          }
                          blend_cache.lcd_mask = 0;
                          sonic_reset_history(presentation);
@@ -485,7 +702,7 @@
                          // A load re-primes the machine, so it also opens a new
                          // digest epoch: it is the only alignment point two
                          // independently launched processes share, since
-@@ -4178,13 +4322,13 @@
+@@ -4178,13 +4387,13 @@
                      if(event.type==SDL_CONTROLLERBUTTONDOWN)sonic_capture_binding(runtime_menu_state,false,button);
                      continue;
                  }
@@ -505,7 +722,29 @@
                      recomp_runtime_ui_handle_input(
                          runtime_ui, menu_input,
                          event.type == SDL_CONTROLLERBUTTONDOWN, false)) {
-@@ -4234,6 +4378,16 @@
+@@ -4224,6 +4433,21 @@
+                     publish_keys();
+                 }
+             }
++            if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT &&
++                event.button.windowID == g_sonic_options_window && g_sonic_options_back.w) {
++                const auto& back = g_sonic_options_back;
++                if (event.button.x >= back.x && event.button.x < back.x + back.w &&
++                    event.button.y >= back.y && event.button.y < back.y + back.h) {
++                    if (runtime_menu_open()) {
++                        recomp_runtime_ui_handle_input(runtime_ui, RECOMP_RUNTIME_UI_INPUT_BACK, true, false);
++                        finish_runtime_menu_input(true);
++                    } else {
++                        options_back_frames = 2;
++                        publish_keys();
++                    }
++                    continue;
++                }
++            }
+             if (runtime_menu_open() &&
+                 (event.type == SDL_MOUSEBUTTONDOWN ||
+                  event.type == SDL_MOUSEBUTTONUP ||
+@@ -4234,6 +4458,16 @@
                  event.type == SDL_MOUSEBUTTONDOWN &&
                  event.button.button == SDL_BUTTON_LEFT &&
                  event.button.windowID == presentation.window_ids[0];
@@ -522,7 +761,25 @@
              if (primary_left_down && g_sonic_title_button.w) {
                  const auto& button = g_sonic_title_button;
                  if (event.button.x >= button.x && event.button.x < button.x + button.w &&
-@@ -4746,9 +4900,11 @@
+@@ -4253,7 +4487,7 @@
+                 primary_left_down ||
+                 (bottom_left_down && mph_prime_unified_window_focus);
+             const SDL_Rect top_hit = sonic_screen_rect(0);
+-            const SDL_Rect bottom_hit = sonic_screen_rect(1);
++            const auto& bottom_hit = g_sonic_touch_view;
+             const NdsLogicalRect stacked_top_screen{
+                 top_hit.x, top_hit.y, g_sonic_focus_screen == 1 ? 0 : top_hit.w, top_hit.h};
+             const NdsLogicalRect stacked_bottom_touch{
+@@ -4439,7 +4673,7 @@
+             focus_release_pending = false;
+         }
+ 
+-        // ── Gamepad dual-stick poll (once per shown frame) ───────────────
++        // â”€â”€ Gamepad dual-stick poll (once per shown frame) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+         mph_pad_frame_x = 0;
+         mph_pad_frame_y = 0;
+         if (controller) {
+@@ -4746,9 +4980,11 @@
              const bool was_continuous = continuous_camera.active();
              const bool was_centered = continuous_camera.centered();
              const int previous_fov = continuous_camera.fov_percent();
@@ -536,7 +793,21 @@
              if (was_continuous != continuous_camera.active() ||
                  was_centered != continuous_camera.centered() ||
                  previous_fov != continuous_camera.fov_percent()) {
-@@ -4843,25 +4999,21 @@
+@@ -4808,8 +5044,11 @@
+             }
+         }
+ 
+-        if (!sonic_menu_paused && title_start_frames && --title_start_frames == 0)
+-            publish_keys();
++        if (!sonic_menu_paused) {
++            bool released = title_start_frames && --title_start_frames == 0;
++            if (options_back_frames && --options_back_frames == 0) released = true;
++            if (released) publish_keys();
++        }
+         if (mouse_down || touch_release_pending)
+             ++touch_frames_held;
+         if (touch_release_pending && touch_frames_held >= 2) {
+@@ -4843,25 +5082,32 @@
          // roughly half a frame, then maintain audio backpressure separately.
          const int published_lcd = nds_gpu2d_presented_main_screen();
          SonicFrameView view = sonic_frame_view(presentation.separate,
@@ -551,6 +822,17 @@
 +            runtime_menu_open(), published_lcd, ready_ns);
          if (continuous_camera.active()) view.pan_gameplay = false;
          nds_gpu2d_set_menu_foreground(view.foreground_layers());
++        const bool use_panorama = !presentation.separate && !presentation.gl_top && g_sonic_pc.screen_mode;
++        const bool combine_art = view.menu_art && !view.opening_art && !view.special_intro_art;
++        const auto panorama = !use_panorama ? NdsSonicPanorama::None :
++            view.native_options ? NdsSonicPanorama::Options :
++            title_wide_width <= 256 || view.opening_art || view.special_intro_art ?
++                NdsSonicPanorama::None :
++            view.title_prompt ? NdsSonicPanorama::Title :
++            combine_art || view.map_stats ? NdsSonicPanorama::None : NdsSonicPanorama::Scene;
++        const unsigned panorama_lcds = panorama == NdsSonicPanorama::None ? 0 :
++            view.native_options ? 3u : view.visible_lcds();
++        nds_gpu2d_set_sonic_panorama(panorama, panorama_lcds, title_wide_width);
          if (!presentation.separate && !presentation.gl_top && g_sonic_pc.screen_mode &&
 -            (view.focus < 0 || view.boss_panel || view.special_stage_play) && !runtime_menu_open() && !sonic_menu_paused &&
 +            (view.focus < 0 || view.player || view.boss_panel || view.special_stage_play) &&
@@ -568,20 +850,24 @@
                      view.player = view.player || rings;
                      view.focus = 1 - lcd;
                      view.pan_gameplay = false;
-@@ -4918,8 +5070,31 @@
+@@ -4918,8 +5164,35 @@
          else if (nds_gpu2d_direct_present_frame_active())
              top_width = nds_gpu3d_output_width();
          if (options.adaptive_screens & NDS_ADAPTIVE_BOTTOM)
 -            bottom_pixels =
 -                nds_gpu2d_adaptive_framebuffer(1, &bottom_width);
 +            bottom_pixels = nds_gpu2d_adaptive_framebuffer(1, &bottom_width);
-+        const bool wide_stage = title_wide_width > 256 && view.focus == published_lcd &&
-+            !view.special_stage_tap && (continuous_camera.active() || view.special_stage_play || view.player);
-+        if (wide_stage) {
++        if (panorama_lcds & 1u) {
++            if (const auto* expanded = nds_gpu2d_sonic_panorama(0, panorama, &top_width))
++                top_pixels = expanded;
++        }
++        if (panorama_lcds & 2u) {
++            if (const auto* expanded = nds_gpu2d_sonic_panorama(1, panorama, &bottom_width))
++                bottom_pixels = expanded;
++        }
++        if (title_wide_width > 256 && continuous_camera.active() && view.focus == published_lcd) {
 +            uint16_t width = 256;
-+            const auto* wide = continuous_camera.active()
-+                ? nds_gpu2d_sonic_wide_framebuffer(view.focus, &width)
-+                : nds_gpu2d_adaptive_framebuffer(view.focus, &width, true, view.special_stage_play);
++            const auto* wide = nds_gpu2d_sonic_wide_framebuffer(view.focus, &width);
 +            if (width > title_wide_width) {
 +                const int margin = (width - title_wide_width) / 2;
 +                wide_crop.resize(static_cast<size_t>(title_wide_width) * kScreenHeight);
@@ -591,10 +877,10 @@
 +                wide = wide_crop.data();
 +                width = title_wide_width;
 +            }
-+            if (view.focus == 0) {
++            if (width > 256 && view.focus == 0) {
 +                top_width = width;
 +                top_pixels = wide;
-+            } else {
++            } else if (width > 256) {
 +                bottom_width = width;
 +                bottom_pixels = wide;
 +            }
@@ -602,6 +888,28 @@
          phase_adaptive_ticks +=
              SDL_GetPerformanceCounter() - adaptive_start;
          observe_top_black_bands(native_top, shown_frames);
+@@ -4940,10 +5213,11 @@
+         // presenter is excluded above; direct-present frames are excluded
+         // again per frame because their top surface lives on the GPU.
+         NdsGpu2dPcRasterFrame hd_layers{};
+-        const bool high_resolution_3d = g_sonic_pc.internal_resolution &&
++        const bool high_resolution_3d = presentation.pc_raster_preset &&
+             !runtime_menu_open() && nds_gpu3d_pc_raster_texture() &&
+-            (((blend_lcds & 1u) && nds_gpu2d_pc_raster_frame(0, &hd_layers)) ||
+-             ((blend_lcds & 2u) && nds_gpu2d_pc_raster_frame(1, &hd_layers)));
++            (((blend_lcds & 1u) && nds_gpu2d_pc_raster_frame(0, &hd_layers, top_width)) ||
++             ((blend_lcds & 2u) && nds_gpu2d_pc_raster_frame(1, &hd_layers,
++                view.character_art ? kScreenWidth : bottom_width)));
+         const uint64_t history_interval_ns = !buffered_gameplay ? 0 :
+             interpolation_active ? half_frame_ns : frame_duration_ns;
+         if (!buffered_gameplay || (presentation.history_due_ns &&
+@@ -5653,3 +5927,6 @@
+     return "{\"active\":0}";
+ #endif
+ }
++
++
++
 --- a/runner/src/gpu2d.cpp
 +++ b/runner/src/gpu2d.cpp
 @@ -134,6 +134,8 @@
@@ -613,7 +921,33 @@
  bool g_adaptive_skybox_fill = false;
  bool g_adaptive_center_native = false;
  uint32_t g_adaptive_center_max_polygons = 0;
-@@ -487,7 +489,7 @@
+@@ -152,12 +154,22 @@
+ std::vector<uint32_t> g_hd_below_pixels;
+ NdsGpu2dHdFrame g_hd_frame{};
+ struct PcRasterLayers {
+-    std::array<uint32_t, 256 * 192 * 2> top{};
+-    std::array<uint32_t, 256 * 192 * 2> below{};
++    std::array<uint32_t, kMaxAdaptiveWidth * 192 * 2> top{};
++    std::array<uint32_t, kMaxAdaptiveWidth * 192 * 2> below{};
++    int width = 256;
++    int left = 0;
++    int raster_width = 256;
+     // BLDCNT, master brightness, scroll/route, and blend coefficients.
+     std::array<uint32_t, 192 * 4> scanlines{};
+ };
+-PcRasterLayers g_pc_layers[2];
++PcRasterLayers g_pc_layers[2], g_pc_wide_layers[2];
++struct SonicPanorama {
++    NdsSonicPanorama mode = NdsSonicPanorama::None;
++    unsigned lcd_mask = 0;
++    uint16_t width = 256;
++};
++SonicPanorama g_sonic_panorama, g_sonic_published_panorama[2];
++AdaptiveFrame g_sonic_panorama_pixels[2][2];
+ // PC menu foreground. Each render job owns one row of the back buffer.
+ Frame g_menu_foreground[2];
+ std::array<bool, 192> g_menu_foreground_rows[2]{};
+@@ -487,7 +499,7 @@
  // with bit 15 as the "opaque" flag; target/priority/order are per-layer
  // constants on a text BG so they live once beside the buffer.
  struct BgLine {
@@ -622,7 +956,7 @@
      uint8_t prio = 0;
      uint8_t target = 0;
      uint8_t order = 0;
-@@ -536,7 +538,8 @@
+@@ -536,7 +548,8 @@
  
  void decode_text_line(const Unit& u, int engine, int bg, int y,
                        const uint8_t* palette,
@@ -632,7 +966,7 @@
      TextLine line = prepare_text_line(u, engine, bg, y, palette, &vram);
      out.prio = static_cast<uint8_t>(line.cnt & 3u);
      out.target = static_cast<uint8_t>(1u << bg);
-@@ -544,8 +547,8 @@
+@@ -544,8 +557,8 @@
  
      if ((line.cnt & 0x40u) && u.bg_mosaic_x) {
          // Mosaic-X resamples per pixel; keep the exact per-pixel path.
@@ -643,7 +977,7 @@
              out.color[x] = p.valid
                  ? static_cast<uint16_t>(p.color | 0x8000u) : 0u;
          }
-@@ -567,10 +570,10 @@
+@@ -567,10 +580,10 @@
      }
  
      int x = 0;
@@ -657,7 +991,7 @@
          const uint32_t map_addr =
              row_base + ((sx & 0xF8u) >> 2) + ((sx & line.width_extra) << 3);
          const uint16_t tile = static_cast<uint16_t>(
-@@ -651,7 +654,8 @@
+@@ -651,7 +664,8 @@
  
  void decode_affine_line(const Unit& u, int engine, int bg, int y,
                          const uint8_t* palette,
@@ -667,7 +1001,7 @@
      const uint16_t cnt = u.bgcnt[bg];
      setup_affine_output(u, bg, out);
  
-@@ -679,8 +683,9 @@
+@@ -679,8 +693,9 @@
      const int affine = bg - 2;
      const int mosaic_width =
          (cnt & 0x0040u) ? static_cast<int>(u.bg_mosaic_x) + 1 : 1;
@@ -679,7 +1013,7 @@
          const int32_t final_x = line_x + sample_x * u.pa[affine];
          const int32_t final_y = line_y + sample_x * u.pc[affine];
          if ((static_cast<uint32_t>(final_x | final_y) & overflowmask) != 0u)
-@@ -706,7 +711,8 @@
+@@ -706,7 +721,8 @@
  
  void decode_extended_line(const Unit& u, int engine, int bg, int y,
                            const uint8_t* palette,
@@ -689,7 +1023,7 @@
      const uint16_t cnt = u.bgcnt[bg];
      setup_affine_output(u, bg, out);
  
-@@ -733,8 +739,9 @@
+@@ -733,8 +749,9 @@
          const uint32_t overflow_y = (cnt & 0x2000u) ? 0u : ~ymask;
          const uint32_t bitmap_base = (cnt & 0x1F00u) << 6u;
          const bool direct = (cnt & 0x0004u) != 0u;
@@ -701,7 +1035,7 @@
              const int32_t final_x = line_x + sample_x * u.pa[affine];
              const int32_t final_y = line_y + sample_x * u.pc[affine];
              if ((static_cast<uint32_t>(final_x) & overflow_x) ||
-@@ -777,8 +784,9 @@
+@@ -777,8 +794,9 @@
      }
      const bool extpal = (u.dispcnt & 0x40000000u) != 0u;
      yshift -= 3u;
@@ -713,17 +1047,17 @@
          const int32_t final_x = line_x + sample_x * u.pa[affine];
          const int32_t final_y = line_y + sample_x * u.pc[affine];
          if ((static_cast<uint32_t>(final_x | final_y) & overflowmask) != 0u)
-@@ -847,7 +855,8 @@
+@@ -847,7 +865,8 @@
                       int out_width,
                       const uint8_t* oam, const uint8_t* palette,
                       const NdsVramRendererView& vram,
 -                     uint8_t* obj_window = nullptr) {
 +                     uint8_t* obj_window = nullptr, bool expand_affine = false,
-+                     int boost_margin = -1) {
++                     int boost_margin = -1, int object_origin = 0) {
      std::fill_n(out, out_width, Pixel{});
      if (obj_window) std::fill_n(obj_window, out_width, 0u);
      if (!(u.dispcnt&0x1000u)) return;
-@@ -868,8 +877,26 @@
+@@ -868,8 +887,28 @@
              int row=(line_y-sy)&0xFF;
              if (row>=bh) continue;
              int sx=static_cast<int16_t>(a1<<7)>>7;
@@ -742,7 +1076,9 @@
              int output_sx = sx;
 -            if (out_width > 256) {
 +            int output_bw = bw;
-+            if (boost_margin >= 0 && hud_meter) {
++            if (object_origin) {
++                output_sx = sx + object_origin;
++            } else if (boost_margin >= 0 && (hud_meter || hud_pulse)) {
 +                output_sx = sx + boost_margin;
 +            } else if (scaled) {
 +                output_sx = floor_div(sx * out_width, 256);
@@ -751,7 +1087,7 @@
                  const int extra = (out_width - 256) / 2;
                  if (engine == 0 && g_adaptive_hud_anchor) {
                      const int center = sx + bw / 2;
-@@ -890,7 +917,7 @@
+@@ -890,7 +929,7 @@
                      output_sx = sx + extra;
                  }
              }
@@ -760,7 +1096,7 @@
              const int mode=(a0>>10)&3;
              if (mode==2 && !obj_window) continue;
              const bool color256=a0&0x2000u;
-@@ -961,11 +988,13 @@
+@@ -961,11 +1000,13 @@
                  }
                  continue;
              }
@@ -777,7 +1113,7 @@
                      if(px<0||px>=w||py<0||py>=h) continue;
                  }else{
                      px=(a1&0x1000u)?w-1-dx:dx;
-@@ -1063,6 +1092,9 @@
+@@ -1063,6 +1104,9 @@
  struct LineScratch {
      std::array<BgLine, 4> bg_lines{};
      std::array<uint32_t, 256> comp6{};
@@ -787,15 +1123,17 @@
      std::array<Pixel, 256> obj{};
      std::array<uint8_t, 256> obj_window{};
      // Profiling accumulators, merged into the module counters at a drain so
-@@ -1094,6 +1126,7 @@
+@@ -1094,7 +1138,9 @@
      bool engine_active[2]{};
      bool bg0_3d = false;
      bool pc_raster = false;
 +    uint16_t sonic_wide_width = 0;
      uint8_t menu_foreground_layers = 0;
++    SonicPanorama panorama;
      bool cap = false;
      uint32_t capw = 0;
-@@ -1193,13 +1226,16 @@
+     uint8_t direct_class = 0;
+@@ -1193,13 +1239,31 @@
                     const uint8_t* oam, const NdsVramRendererView& vram,
                     const uint32_t* line3d, bool bg0_3d, uint32_t* out,
                     LineScratch& sc, PcRasterLayers* layers,
@@ -803,30 +1141,66 @@
 -    std::array<Pixel,256>& obj = sc.obj;
 -    std::array<uint8_t,256>& obj_window = sc.obj_window;
 +                   uint32_t* foreground_mask, uint8_t foreground_layers,
-+                   int width = 256, bool reuse_backgrounds = false) {
++                   int width = 256, bool reuse_backgrounds = false,
++                   NdsSonicPanorama panorama = NdsSonicPanorama::None,
++                   bool options_front = false, int visible_width = 256) {
 +    const bool wide = width > 256;
++    const bool scene = panorama != NdsSonicPanorama::None;
++    const int overscan = (width - 256) / 2;
++    const int crop = (width - visible_width) / 2;
++    // The Tails art and touch-screen controls are on different engines,
++    // so their object coordinates have different origins in the shared scene.
++    const int object_origin = panorama != NdsSonicPanorama::Options ? 0 :
++        options_front ? (width + visible_width) / 2 - 256 : crop - 127;
 +    auto* obj = wide ? sc.wide_obj.data() : sc.obj.data();
 +    auto* obj_window = wide ? sc.wide_window.data() : sc.obj_window.data();
      const auto obj_start = profiling() ? std::chrono::steady_clock::now()
                                         : std::chrono::steady_clock::time_point{};
 -    render_obj_line(u, engine, y, obj.data(), 256, oam, palette, vram,
 -                    obj_window.data());
-+    // 16:9 is cropped from the 384-pixel raster. Keep the meter inside that crop.
-+    const int boost_margin = wide ? std::max(0, (width == 384 ? width - 342 : 0) / 2) : -1;
-+    render_obj_line(u, engine, y, obj, width, oam, palette, vram, obj_window, wide, boost_margin);
++    // A double-size OBJ starts at -15 during the moving Boost pulse.
++    const int boost_margin = wide && !scene ? crop + 16 : -1;
++    if (panorama == NdsSonicPanorama::Options && !options_front) {
++        std::fill_n(obj, width, Pixel{});
++        std::fill_n(obj_window, width, 0u);
++    } else {
++        render_obj_line(u, engine, y, obj, width, oam, palette, vram,
++                        obj_window, wide && !scene, boost_margin, object_origin);
++    }
      if (profiling()) {
          sc.obj_ns += static_cast<uint64_t>(
              std::chrono::duration_cast<std::chrono::nanoseconds>(
-@@ -1213,18 +1249,22 @@
-     const uint8_t active_mask = bg_active_mask(u, bg0_3d);
+@@ -1210,21 +1274,42 @@
+     std::array<BgLine, 4>& bg_lines = sc.bg_lines;
+     size_t bg_count = 0;
+     int active_bgs[4];
+-    const uint8_t active_mask = bg_active_mask(u, bg0_3d);
++    uint8_t active_mask = bg_active_mask(u, bg0_3d);
++    if (panorama == NdsSonicPanorama::Options)
++        active_mask &= options_front ? 0x03u : 0x0cu;
      for (int bg = 0; bg < 4; ++bg)
          if (active_mask & (1u << bg)) active_bgs[bg_count++] = bg;
 -    for (size_t i = 0; i < bg_count; ++i)
 -        decode_bg_line(u, engine, active_bgs[i], y, palette, vram,
 -                       bg_lines[i]);
++    std::array<bool, 4> span{};
 +    if (!reuse_backgrounds) {
-+        for (size_t i = 0; i < bg_count; ++i)
-+            decode_bg_line(u, engine, active_bgs[i], y, palette, vram, bg_lines[i]);
++        for (size_t i = 0; i < bg_count; ++i) {
++            const int bg = active_bgs[i];
++            const auto kind = bg_kind(u, bg);
++            // The high-numbered menu plane carries the repeating backdrop.
++            // The artwork, labels and animated buttons have their own origins.
++            span[i] = scene && !options_front &&
++                (panorama == NdsSonicPanorama::Scene || bg == 3);
++            if (!span[i])
++                decode_bg_line(u, engine, bg, y, palette, vram, bg_lines[i]);
++            else if (kind == BgKind::Text)
++                decode_text_line(u, engine, bg, y, palette, vram, bg_lines[i], -overscan, width);
++            else if (kind == BgKind::Affine)
++                decode_affine_line(u, engine, bg, y, palette, vram, bg_lines[i], -overscan, width);
++            else
++                decode_extended_line(u, engine, bg, y, palette, vram, bg_lines[i], -overscan, width);
++        }
 +    }
      const uint8_t prio3d = static_cast<uint8_t>(u.bgcnt[0] & 3u);
 +    const bool fixed_bg0 = bg_kind(u, 0) == BgKind::Text;
@@ -837,30 +1211,63 @@
      const NdsGpu2dWindowState window_state{u.dispcnt, u.win};
 -    for (int x = 0; x < 256; ++x) {
 +    for (int x = 0; x < width; ++x) {
-+        const int guest_x = wide ? x * 256 / width : x;
-+        const int hud_x = x - (width - 256) / 2;
++        const int hud_x = x - (panorama == NdsSonicPanorama::Options ? object_origin : overscan);
++        const int guest_x = scene ? std::clamp(hud_x, 0, 255) : wide ? x * 256 / width : x;
          const uint8_t window_mask = nds_gpu2d_window_mask(
 -            window_state, static_cast<uint8_t>(x), static_cast<uint8_t>(y),
 +            window_state, static_cast<uint8_t>(guest_x), static_cast<uint8_t>(y),
              obj_window[x] != 0u);
          Pixel top = backdrop, below = backdrop;
          auto push = [&](const Pixel& p) {
-@@ -1232,9 +1272,11 @@
+@@ -1232,16 +1317,22 @@
              else if (ahead(p, below)) { below = p; }
          };
          for (size_t i = 0; i < bg_count; ++i) {
 -            const uint16_t c = bg_lines[i].color[x];
 -            if (!(c & 0x8000u) || !(window_mask & (1u << active_bgs[i])))
 -                continue;
-+            const int column = active_bgs[i] == 0 && fixed_bg0
-+                ? hud_x : guest_x;
-+            if (column < 0 || column >= 256 || !(window_mask & (1u << active_bgs[i]))) continue;
++            const int column = span[i] ? x :
++                scene || (active_bgs[i] == 0 && fixed_bg0) ? hud_x : guest_x;
++            if (column < 0 || column >= (span[i] ? width : 256) ||
++                !(window_mask & (1u << active_bgs[i]))) continue;
 +            const uint16_t c = bg_lines[i].color[column];
 +            if (!(c & 0x8000u)) continue;
              const BgLine& l = bg_lines[i];
              push(Pixel{rgb6(static_cast<uint16_t>(c & 0x7FFFu)),
                         l.target, 0, l.prio, l.order, true});
-@@ -1775,6 +1817,9 @@
+         }
+-        if (obj[x].valid && (window_mask & 0x10u)) push(obj[x]);
+-        if (layers) {
+-            const size_t offset = (y * 256u + x) * 2u;
++        // Some menu transitions park entire buttons in negative OBJ
++        // coordinates. A wider viewport must not reveal those hidden buttons.
++        if (obj[x].valid && (!options_front || (hud_x >= 0 && hud_x < 256)) &&
++            (window_mask & 0x10u)) push(obj[x]);
++        if (layers && x >= crop && x < crop + visible_width) {
++            const size_t offset = (y * visible_width + x - crop) * 2u;
+             const uint32_t flags = (window_mask & 0x20u ? 128u : 0u) |
+                                    (window_mask & 1u ? 64u : 0u);
+             auto meta = [flags](const Pixel& p) {
+@@ -1737,6 +1828,18 @@
+     job.buffer = static_cast<uint32_t>(g_front ^ 1);
+     job.line3d = nullptr;
+     job.menu_foreground_layers = g_menu_foreground_layers;
++    job.panorama = g_sonic_panorama;
++    if (y == 0) {
++        g_sonic_published_panorama[job.buffer] = job.panorama;
++        const int raster_width = nds_gpu3d_output_width();
++        auto& native = g_pc_layers[job.buffer];
++        native.left = (raster_width - 256) / 2;
++        native.raster_width = raster_width;
++        auto& wide = g_pc_wide_layers[job.buffer];
++        wide.width = job.panorama.width;
++        wide.left = (raster_width - wide.width) / 2;
++        wide.raster_width = raster_width;
++    }
+     // Rush can capture its 3D player into OBJ textures, so BG0's 3D flag
+     // is not a reliable indicator. Follow the main engine's physical LCD.
+     g_present_main_route.record(job.buffer,g_unit[0].dispcnt,engine_a_on_top);
+@@ -1775,6 +1878,9 @@
                   (job.unit[0].dispcnt & 0x100u) != 0;
  
      sonic_capture_camera_gap(job);
@@ -870,7 +1277,17 @@
  
      const bool direct_3d = job.engine_active[0] && !line_forceblank(job, 0) &&
          job.bg0_3d && ((job.unit[0].dispcnt >> 16) & 3u) == 1u;
-@@ -1840,14 +1885,44 @@
+@@ -1788,6 +1894,9 @@
+         config[2] = (1u + job.screen[0]) | (uint32_t{nds_gpu3d_render_xpos()} << 8) |
+                     (uint32_t{u.bgcnt[0] & 3u} << 24);
+         config[3] = u.eva | (uint32_t{u.evb} << 8) | (uint32_t{u.evy} << 16);
++        if (job.sonic_wide_width ||
++            ((job.panorama.lcd_mask & (1u << job.screen[0])) && job.panorama.width > 256))
++            std::copy_n(config, 4, g_pc_wide_layers[job.buffer].scanlines.data() + y * 4);
+     }
+ 
+     // The 3D line and the wide-3D snapshot are pulled here, in scanline order,
+@@ -1840,16 +1949,85 @@
      }
  }
  
@@ -890,8 +1307,9 @@
 +    const bool shared_backgrounds = line_general_path(u, 0, job.bg0_3d, job.cap) ||
 +        (job.menu_foreground_layers && job.screen[0] == 1);
 +    compose_line6(0, job.y, u, job.palette[0], job.oam[0], *job.vram[0],
-+                  line3d, job.bg0_3d, sc.wide_comp6.data(), sc, nullptr, nullptr, 0,
-+                  width, shared_backgrounds);
++                  line3d, job.bg0_3d, sc.wide_comp6.data(), sc,
++                  job.pc_raster ? &g_pc_wide_layers[job.buffer] : nullptr, nullptr, 0,
++                  width, shared_backgrounds, NdsSonicPanorama::None, false, job.panorama.width);
 +    const uint32_t mode = u.master_bright >> 14;
 +    const uint32_t intensity = std::min<uint32_t>(16, u.master_bright & 31u);
 +    for (int x = 0; x < width; ++x) {
@@ -902,20 +1320,69 @@
 +    }
 +}
 +
++void render_sonic_panorama_line(const LineJob& job, int engine, LineScratch& sc) {
++    const auto& frame = job.panorama;
++    const int lcd = job.screen[engine];
++    if (!(frame.lcd_mask & (1u << lcd)) || (engine == 0 && job.sonic_wide_width)) return;
++    const int width = nds_gpu3d_output_width();
++    const int crop = (width - frame.width) / 2;
++    auto* dst = g_sonic_panorama_pixels[job.buffer][lcd].data() + job.y * frame.width;
++    const auto& u = job.unit[engine];
++    const auto* native = g_fb[job.buffer][lcd].data() + job.y * 256;
++    const bool options_front = frame.mode == NdsSonicPanorama::Options && lcd == 1;
++    if (!job.engine_active[engine] || line_forceblank(job, engine) || !job.vram[engine] ||
++        ((u.dispcnt >> 16) & (engine ? 1u : 3u)) != 1u) {
++        if (options_front) std::fill_n(dst, frame.width, 0u);
++        else std::fill_n(dst, frame.width, native[128]);
++        return;
++    }
++    const bool bg0 = engine == 0 && job.bg0_3d;
++    const auto* line3d = bg0 ? g_wide_3d_frame[job.buffer].data() + job.y * width : nullptr;
++    std::array<uint32_t, kMaxAdaptiveWidth> alpha{};
++    compose_line6(engine, job.y, u, job.palette[engine], job.oam[engine], *job.vram[engine],
++                  line3d, bg0, sc.wide_comp6.data(), sc,
++                  engine == 0 && job.pc_raster && frame.width > 256 ? &g_pc_wide_layers[job.buffer] : nullptr,
++                  options_front ? alpha.data() : nullptr, 0x13u,
++                  width, false, frame.mode, options_front, frame.width);
++    const unsigned mode = u.master_bright >> 14;
++    const unsigned intensity = std::min<unsigned>(16u, u.master_bright & 31u);
++    for (int x = 0; x < frame.width; ++x) {
++        auto color = sc.wide_comp6[x + crop];
++        if (mode == 1u) color = brighten(color, intensity, 0u);
++        if (mode == 2u) color = darken(color, intensity, 15u);
++        dst[x] = options_front && !alpha[x + crop] ? 0u : to_rgb32(color);
++    }
++}
++
  void render_line_job(LineJob& job, LineScratch& sc) {
      if (!profiling()) {
          if (job.engine_active[0]) render_engine_line(job, 0, sc);
 +        render_sonic_wide_line(job, sc);
++        render_sonic_panorama_line(job, 0, sc);
          if (job.engine_active[1]) render_engine_line(job, 1, sc);
++        render_sonic_panorama_line(job, 1, sc);
          return;
      }
      const auto start = std::chrono::steady_clock::now();
      if (job.engine_active[0]) render_engine_line(job, 0, sc);
 +    render_sonic_wide_line(job, sc);
++    render_sonic_panorama_line(job, 0, sc);
      const auto middle = std::chrono::steady_clock::now();
      if (job.engine_active[1]) render_engine_line(job, 1, sc);
++    render_sonic_panorama_line(job, 1, sc);
      const auto finish = std::chrono::steady_clock::now();
-@@ -2224,6 +2299,7 @@
+     sc.render_ns += ns_since(start, finish);
+     const uint64_t engine_a_ns = ns_since(start, middle);
+@@ -2169,6 +2347,8 @@
+     drain_pool(NDS_GPU2D_FENCE_FRAME);
+     g_unit={};
+     for (auto& layers : g_pc_layers) layers.scanlines.fill(0);
++    for (auto& layers : g_pc_wide_layers) layers.scanlines.fill(0);
++    for (auto& frame : g_sonic_published_panorama) frame = {};
+     g_main_displayed_3d[0] = g_main_displayed_3d[1] = false;
+     g_front = 0;
+     g_present_main_route={};
+@@ -2224,6 +2404,7 @@
      for (auto& frame : g_wide_3d_frame) frame.fill(0u);
      for (auto& frame : g_wide_3d_attr_frame) frame.fill(0u);
      g_wide_3d_width.fill(0u);
@@ -923,7 +1390,16 @@
      for (auto& frame : g_direct_object_frame) frame.fill(0u);
  }
  void nds_gpu2d_stop(){
-@@ -2363,6 +2439,7 @@
+@@ -2336,6 +2517,8 @@
+     g_front = in.front;
+     for (auto& rows : g_menu_foreground_rows) rows.fill(false);
+     for (auto& layers : g_pc_layers) layers.scanlines.fill(0);
++    for (auto& layers : g_pc_wide_layers) layers.scanlines.fill(0);
++    for (auto& frame : g_sonic_published_panorama) frame = {};
+     g_main_displayed_3d[0] = g_main_displayed_3d[1] = false;
+     g_present_main_route={};
+     g_sonic_camera_gap[0].height = g_sonic_camera_gap[1].height = 0;
+@@ -2363,6 +2546,7 @@
      for (auto& frame : g_wide_3d_frame) frame.fill(0u);
      for (auto& frame : g_wide_3d_attr_frame) frame.fill(0u);
      g_wide_3d_width.fill(0u);
@@ -931,17 +1407,42 @@
      for (auto& frame : g_direct_object_frame) frame.fill(0u);
      return true;
  }
-@@ -2664,6 +2741,9 @@
+@@ -2502,6 +2686,7 @@
+     g_present_main_route.published(g_front);
+     g_sonic_camera_gap[g_front ^ 1].height = 0;
+     g_pc_layers[g_front ^ 1].scanlines.fill(0);
++    g_pc_wide_layers[g_front ^ 1].scanlines.fill(0);
+     g_menu_foreground_rows[g_front ^ 1].fill(false);
+     g_main_displayed_3d[g_front ^ 1] = false;
+ }
+@@ -2514,12 +2699,14 @@
+     return configured_3d || g_main_displayed_3d[g_front ^ 1];
+ }
+ 
+-bool nds_gpu2d_pc_raster_frame(int lcd, NdsGpu2dPcRasterFrame* out) {
+-    const auto& layers = g_pc_layers[g_front];
++bool nds_gpu2d_pc_raster_frame(int lcd, NdsGpu2dPcRasterFrame* out, int width) {
++    const auto& layers = width == 256 ? g_pc_layers[g_front] : g_pc_wide_layers[g_front];
++    if (layers.width != width) return false;
+     for (size_t y = 0; y < 192; ++y) {
+         if ((layers.scanlines[4 * y + 2] & 3u) != static_cast<uint32_t>(lcd + 1))
+             continue;
+-        *out = {layers.top.data(), layers.below.data(), layers.scanlines.data()};
++        *out = {layers.top.data(), layers.below.data(), layers.scanlines.data(),
++                layers.width, layers.left, layers.raster_width};
+         return true;
+     }
+     return false;
+@@ -2664,6 +2851,8 @@
      int hud_bgs[3]{};
      size_t hud_bg_count = 0;
      bool snapshot_matches = false;
 +    bool wide_affine = false;
 +    bool guest_wide = false;
-+    const uint32_t* panorama_background = nullptr;
      bool emit_hd = false;
      uint32_t front = 0;
  };
-@@ -2697,10 +2777,23 @@
+@@ -2697,10 +2886,19 @@
      auto& hud_bg_lines = sc.hud_bg_lines;
      (void)extra;
      render_obj_line(u, 0, y, obj.data(), output_width,
@@ -954,12 +1455,8 @@
 +    for (size_t i = 0; i < hud_bg_count; ++i) {
 +        const int bg = hud_bgs[i];
 +        const auto kind = bg_kind(u, bg);
-+        const bool extend_text = c.panorama_background && kind == BgKind::Text;
-+        extended[i] = extend_text ||
-+            (c.wide_affine && (kind == BgKind::Affine || kind == BgKind::Extended));
-+        if (extend_text)
-+            decode_text_line(u, 0, bg, y, palette, *vram, hud_bg_lines[i], -extra, output_width);
-+        else if (extended[i] && !c.guest_wide && kind == BgKind::Affine)
++        extended[i] = c.wide_affine && (kind == BgKind::Affine || kind == BgKind::Extended);
++        if (extended[i] && !c.guest_wide && kind == BgKind::Affine)
 +            decode_affine_line(u, 0, bg, y, palette, *vram, hud_bg_lines[i], -extra, output_width);
 +        else if (extended[i] && !c.guest_wide)
 +            decode_extended_line(u, 0, bg, y, palette, *vram, hud_bg_lines[i], -extra, output_width);
@@ -969,7 +1466,7 @@
      const uint32_t* const line3d = snapshot_matches
          ? g_wide_3d_frame[c.front].data() +
                static_cast<size_t>(y) * output_width
-@@ -2821,17 +2914,14 @@
+@@ -2821,17 +3019,14 @@
          const uint8_t window_mask = nds_gpu2d_window_mask(
              window_state, window_x, static_cast<uint8_t>(y),
              obj_window[x] != 0u);
@@ -995,24 +1492,22 @@
          }
          if (obj[x].valid && (window_mask & 0x10u)) push(obj[x]);
          if (emit_hd) {
-@@ -2849,6 +2939,13 @@
-         if (a3 && (window_mask & 0x01u)) {
-             push(Pixel{c3 & 0x003F3F3Fu, 0x01u, 0,
-                        prio3d, 1, true, a3});
-+        }
-+        // The Special Stage's sky is authored only inside the DS clip window.
-+        // Continue the sky at the far edges when no expanded layer covers them.
-+        if (c.panorama_background && top.target == backdrop.target &&
-+            (x < extra || x >= output_width - extra)) {
-+            dst[x] = c.panorama_background[y * 256 + (x < extra ? 0 : 255)];
-+            continue;
-         }
-         uint32_t color = compose(u, top, below,
-                                  (window_mask & 0x20u) != 0u);
-@@ -3027,7 +3124,22 @@
+@@ -3027,7 +3222,34 @@
  
  }  // namespace
  
++void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t width) {
++    g_sonic_panorama = {mode, lcd_mask, width};
++}
++
++const uint32_t* nds_gpu2d_sonic_panorama(int lcd, NdsSonicPanorama mode, uint16_t* width) {
++    const auto& frame = g_sonic_published_panorama[g_front];
++    if (frame.mode != mode || !(frame.lcd_mask & (1u << lcd))) return nullptr;
++    drain_pool(NDS_GPU2D_FENCE_PRESENT);
++    *width = frame.width;
++    return g_sonic_panorama_pixels[g_front][lcd].data();
++}
++
 +const uint32_t* nds_gpu2d_sonic_wide_framebuffer(int screen, uint16_t* width) {
 +    drain_pool(NDS_GPU2D_FENCE_PRESENT);
 +    if (screen == nds_gpu2d_presented_main_screen() && g_sonic_stage_width[g_front] > 256) {
@@ -1028,11 +1523,11 @@
 +}
 +
 +const uint32_t* nds_gpu2d_adaptive_framebuffer(
-+        int screen, uint16_t* width, bool native_fallback, bool panorama_background) {
++        int screen, uint16_t* width, bool native_fallback) {
      drain_pool(NDS_GPU2D_FENCE_PRESENT);
      const uint32_t* native = nds_gpu2d_framebuffer(screen);
      const bool engine_a_on_top = (nds_powercontrol9() & 0x8000u) != 0;
-@@ -3053,8 +3165,12 @@
+@@ -3053,8 +3275,12 @@
      // Native-width composite centred in the adaptive window. Every reason is
      // counted so a pillarboxed title can be diagnosed from the live counters
      // (frontend_stats / profile) instead of by guessing.
@@ -1046,7 +1541,7 @@
          for (int y = 0; y < 192; ++y)
              std::copy_n(native + y * 256, 256,
                          adaptive.data() + y * output_width + extra);
-@@ -3109,7 +3225,7 @@
+@@ -3109,7 +3335,7 @@
          reject = NDS_GPU2D_ADAPTIVE_DISPLAY_MODE;
      else if (!bg0_3d)
          reject = NDS_GPU2D_ADAPTIVE_NO_BG0_3D;
@@ -1055,29 +1550,45 @@
          reject = NDS_GPU2D_ADAPTIVE_HUD_BG;
      else if (nds_gpu3d_render_xpos() != 0u)
          reject = NDS_GPU2D_ADAPTIVE_RENDER_XPOS;
-@@ -3172,6 +3288,9 @@
+@@ -3172,6 +3398,8 @@
      ctx.hud_bgs[2] = hud_bgs[2];
      ctx.hud_bg_count = hud_bg_count;
      ctx.snapshot_matches = snapshot_matches;
 +    ctx.wide_affine = native_fallback;
 +    ctx.guest_wide = native_fallback && nds_gpu3d_guest_wide_projection();
-+    ctx.panorama_background = panorama_background ? native : nullptr;
      ctx.emit_hd = emit_hd;
      ctx.front = g_front;
      composite_adaptive_frame(ctx);
 --- a/runner/src/gpu2d.h
 +++ b/runner/src/gpu2d.h
-@@ -82,7 +82,10 @@
+@@ -82,7 +82,13 @@
  const uint32_t* nds_gpu2d_sonic_camera_gap(int* height);
  // Host-only adaptive presentation surface. Returns the native framebuffer
  // with width=256 when no enhanced surface is active for this physical LCD.
 +const uint32_t* nds_gpu2d_sonic_wide_framebuffer(int screen, uint16_t* width);
++enum class NdsSonicPanorama : uint8_t { None, Scene, Title, Options };
++void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t visible_width);
++const uint32_t* nds_gpu2d_sonic_panorama(int lcd, NdsSonicPanorama mode, uint16_t* width);
  const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width);
 +const uint32_t* nds_gpu2d_adaptive_framebuffer(
-+    int screen, uint16_t* width, bool native_fallback, bool panorama_background = false);
++    int screen, uint16_t* width, bool native_fallback);
  // Title capability for repairing uncovered pixels at a cylindrical skybox
  // seam after the host widens the horizontal field of view.
  void nds_gpu2d_set_adaptive_skybox_fill(bool enabled);
+@@ -133,8 +139,11 @@
+     const uint32_t* top;
+     const uint32_t* below;
+     const uint32_t* scanlines;
+-};
+-bool nds_gpu2d_pc_raster_frame(int lcd, NdsGpu2dPcRasterFrame* out);
++    int width;
++    int raster_left;
++    int raster_width;
++};
++bool nds_gpu2d_pc_raster_frame(int lcd, NdsGpu2dPcRasterFrame* out, int width = 256);
+ bool nds_gpu2d_pc_raster_needed();
+ 
+ struct NdsGpu2dHdFrame {
 --- a/runner/src/gpu3d.cpp
 +++ b/runner/src/gpu3d.cpp
 @@ -658,7 +658,7 @@
@@ -1089,3 +1600,86 @@
          return false;
      g_pc_raster_height = height;
      return true;
+--- a/runner/src/melonds_compute/ComputeHost.cpp
++++ b/runner/src/melonds_compute/ComputeHost.cpp
+@@ -49,6 +49,7 @@
+ bool g_pc_shared = false;
+ bool g_pc_shared_logged = false;
+ int g_pc_width = 0;
++int g_pc_columns = 0;
+ int g_pc_height = 0;
+ 
+ // GL identity, captured once the context is current. Fixed buffers rather
+@@ -255,6 +256,7 @@
+ layout(binding = 6) uniform usampler2D texPcScanlines;
+ layout(location = 13) uniform uint pcLcd;
+ layout(location = 14) uniform uint pcForeground;
++layout(location = 15) uniform ivec3 pcRasterRegion;
+ in vec2 uv;
+ out vec4 outColor;
+ 
+@@ -380,7 +382,7 @@
+ {
+     if (pcLcd != 0u) {
+         vec2 pos = vec2(uv.x, 1.0 - uv.y);
+-        ivec2 dst = ivec2(pos * vec2(256, 192));
++        ivec2 dst = ivec2(pos * vec2(pcRasterRegion.x, 192));
+         uvec4 config = texelFetch(texPcScanlines, ivec2(0, dst.y), 0);
+         if ((config.z & 3u) != pcLcd) {
+             outColor = pcForeground != 0u ? vec4(0.0) :
+@@ -398,7 +400,8 @@
+         Layer below = unpackLayer(texelFetch(texHdBelow, dst, 0).xy);
+         int scroll = int((config.z >> 8) & 511u);
+         if (scroll >= 256) scroll -= 512;
+-        pos.x += float(scroll) / 256.0;
++        pos.x = (pos.x * float(pcRasterRegion.x) + float(pcRasterRegion.y + scroll)) /
++                float(pcRasterRegion.z);
+         if ((pixel.y & 64u) != 0u && pos.x >= 0.0 && pos.x < 1.0) {
+             vec4 hi = texelFetch(tex3dHi, ivec2(pos * vec2(textureSize(tex3dHi, 0))), 0);
+             uint alpha = uint(round(hi.a * 31.0));
+@@ -605,7 +608,7 @@
+     if (g_pc_framebuffer) glDeleteFramebuffers(1, &g_pc_framebuffer);
+     release_pc_readback();
+     g_pc_scanlines = g_pc_color = g_pc_framebuffer = 0;
+-    g_pc_width = g_pc_height = 0;
++    g_pc_width = g_pc_height = g_pc_columns = 0;
+     g_pc_shared = false;
+     g_pc_shared_logged = false;
+     glDeleteTextures(2, g_hd_below_texture);
+@@ -933,9 +936,12 @@
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32UI, 1, 192, 0,
+                      GL_RGBA_INTEGER, GL_UNSIGNED_INT, nullptr);
+-        configure_integer_texture(g_fallback_texture[0], 256);
+-        configure_layer_texture(g_hd_top_texture[0], 256);
+-        configure_layer_texture(g_hd_below_texture[0], 256);
++    }
++    if (g_pc_columns != layers.width) {
++        configure_integer_texture(g_fallback_texture[0], layers.width);
++        configure_layer_texture(g_hd_top_texture[0], layers.width);
++        configure_layer_texture(g_hd_below_texture[0], layers.width);
++        g_pc_columns = layers.width;
+     }
+     glBindFramebuffer(GL_FRAMEBUFFER, g_pc_framebuffer);
+     if (!shared_texture && (g_pc_width != width || g_pc_height != height)) {
+@@ -959,9 +965,9 @@
+         glBindTexture(GL_TEXTURE_2D, texture);
+         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, columns, 192, format, type, data);
+     };
+-    upload(GL_TEXTURE2, g_fallback_texture[0], 256, GL_BGRA_INTEGER, GL_UNSIGNED_BYTE, native_pixels);
+-    upload(GL_TEXTURE4, g_hd_top_texture[0], 256, GL_RG_INTEGER, GL_UNSIGNED_INT, layers.top);
+-    upload(GL_TEXTURE5, g_hd_below_texture[0], 256, GL_RG_INTEGER, GL_UNSIGNED_INT, layers.below);
++    upload(GL_TEXTURE2, g_fallback_texture[0], layers.width, GL_BGRA_INTEGER, GL_UNSIGNED_BYTE, native_pixels);
++    upload(GL_TEXTURE4, g_hd_top_texture[0], layers.width, GL_RG_INTEGER, GL_UNSIGNED_INT, layers.top);
++    upload(GL_TEXTURE5, g_hd_below_texture[0], layers.width, GL_RG_INTEGER, GL_UNSIGNED_INT, layers.below);
+     upload(GL_TEXTURE6, g_pc_scanlines, 1, GL_RGBA_INTEGER, GL_UNSIGNED_INT, layers.scanlines);
+     glActiveTexture(GL_TEXTURE3);
+     glBindTexture(GL_TEXTURE_2D, raster);
+@@ -971,6 +977,7 @@
+     glUseProgram(g_present_program);
+     glUniform1ui(13, static_cast<GLuint>(lcd + 1));
+     glUniform1ui(14, foreground);
++    glUniform3i(15, layers.width, layers.raster_left, layers.raster_width);
+     glBindVertexArray(g_present_vao);
+     glDrawArrays(GL_TRIANGLES, 0, 3);
+ 

@@ -922,7 +922,7 @@ bool sonic_upload_pc_raster(FrontendPresentation& p, int screen, int lcd,
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
     NdsGpu2dPcRasterFrame layers{};
     const uint32_t raster = nds_gpu3d_pc_raster_texture();
-    if (raster && width == 256 && nds_gpu2d_pc_raster_frame(lcd, &layers)) {
+    if (raster && nds_gpu2d_pc_raster_frame(lcd, &layers, width)) {
         const int raster_height = kSonicRasterHeights[p.pc_raster_preset];
         const int raster_width = (width * raster_height + 96) / 192;
         auto* renderer = p.renderers[screen];

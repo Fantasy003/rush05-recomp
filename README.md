@@ -34,6 +34,9 @@ Changing HD Textures or Aspect takes effect after restarting the game. The
 wider camera caps the combined aspect and FOV at a 512-pixel world span to
 fit the stage tile maps. **Original** uses 4:3 in Single Screen mode. Menus
 and results preserve the proportions of their original art on the selected canvas.
+The title and Tails’ Options screen use the game’s backdrop tiles across the viewport.
+Fixed artwork is cropped proportionally where necessary. The internal resolution
+setting applies to 3D rendering in all three aspect modes.
 
 ## v28 settings and Linux build
 
