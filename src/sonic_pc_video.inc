@@ -180,6 +180,7 @@ class SonicContinuousCamera {
     int fov_percent_ = 100;
     static inline bool center_enabled_ = false;
     static inline bool wider_view_ = false;
+    static inline uint16_t render_width_ = 256;
     static inline bool render_origin_valid_ = false;
     static inline bool native_camera_phase_ = false;
     static inline std::array<uint32_t, 4> native_origins_{};
@@ -254,29 +255,37 @@ class SonicContinuousCamera {
             write(work, initial_scan);
     }
 
-    void apply_fov(int percent) {
-        if (percent == 100 && fov_percent_ == 100) return;
-        if (native_camera_phase_ && percent == fov_percent_) return;
-        for (unsigned i = 0; i < native_scales_.size(); ++i) {
+    void apply_fov(int percent, uint16_t output_width = 256) {
+        const bool changed = percent != fov_percent_ || output_width != render_width_;
+        if (!changed && (native_camera_phase_ || !wider_view_)) return;
+        // Wide acts use the game's zoomed tile streamer with a wider horizontal
+        // extent. Preserving the same scale ratio in both axes keeps shapes
+        // proportional after the widescreen viewport is mapped to host pixels.
+        // Keep the largest world span inside the stage's 512-pixel tile maps.
+        const int zoom = std::min(percent, 51200 / output_width);
+        for (size_t i = 0; i < native_scales_.size(); ++i) {
             const uint16_t current = halfword(scale_fields[i]);
-            if (fov_percent_ == 100 || current != applied_scales_[i]) native_scales_[i] = current;
-            const auto zoomed = static_cast<uint16_t>((native_scales_[i] * percent + 50) / 100);
-            write_scale(i, zoomed);
-            applied_scales_[i] = zoomed;
+            if (!wider_view_ || current != applied_scales_[i]) native_scales_[i] = current;
+            const int width_factor = i % 2 == 0 ? output_width : 256;
+            applied_scales_[i] = static_cast<uint16_t>(
+                (native_scales_[i] * zoom * width_factor + 12800) / 25600);
+            write_scale(i, applied_scales_[i]);
         }
-        nds_gpu3d_set_stage_view_scale(
-            percent > 100 ? applied_scales_[0] : 256u,
-            percent > 100 ? applied_scales_[1] : 256u);
-        if (percent != fov_percent_) {
+        nds_gpu3d_set_guest_wide_projection(output_width > 256);
+        nds_gpu3d_set_stage_view_scale(applied_scales_[0], applied_scales_[1]);
+        if (changed) {
             render_origin_valid_ = false;
             refresh_object_loader(true, true);
         }
         fov_percent_ = percent;
-        wider_view_ = percent > 100;
+        render_width_ = output_width;
+        wider_view_ = percent > 100 || output_width > 256;
     }
 
     void reset() {
         nds_gpu3d_set_stage_view_scale(256u, 256u);
+        if (render_width_ > 256) nds_gpu3d_set_guest_wide_projection(false);
+        render_width_ = 256;
         task_ = 0;
         fov_percent_ = 100;
         center_enabled_ = false;
@@ -309,8 +318,8 @@ public:
         // The ARM9 culler decodes this operand as 512 minus the view scale.
         // Keep its native object bounds and margins, but give it the exact
         // world extent from the camera. The renderer still uses the inverse.
-        const unsigned scale = halfword(camera + 0x1eu + 2u * axis);
-        return scale >= 256u && scale <= 512u ? static_cast<uint16_t>(512u - scale) : original;
+        const int scale = halfword(camera + 0x1eu + 2u * axis);
+        return scale >= 256 ? static_cast<uint16_t>(512 - scale) : original;
     }
 
     static uint32_t segment_cull_limit(unsigned axis, uint32_t original) {
@@ -489,7 +498,7 @@ public:
         reset();
     }
 
-    void update(bool enabled, bool center, int percent) {
+    void update(bool enabled, bool center, int percent, uint16_t render_width) {
         if (!enabled) {
             restore();
             return;
@@ -536,14 +545,14 @@ public:
         write(camera + 0xd8u, 0u);
         // Both views use player 0, as in the game's independent configuration.
         write(secondary + 0x38u, sonic_arm9_word(secondary + 0x38u) & ~target_byte);
-        if (center != center_enabled_ || percent != fov_percent_) {
+        if (center != center_enabled_ || percent != fov_percent_ || render_width != render_width_) {
             begin_native_camera();
             render_origin_valid_ = false;
             native_camera_phase_ = false;
             refresh_object_loader(true, true);
         }
         center_enabled_ = center;
-        apply_fov(percent);
+        apply_fov(percent, render_width);
         write(secondary + 0x3cu, sonic_arm9_word(camera + 0x3cu));
         write(secondary + 0x40u, sonic_arm9_word(camera + 0x40u));
         route(0x8000u);
@@ -700,6 +709,7 @@ SonicFrameView sonic_frame_view(bool separate, bool fit, bool menu_open, int mai
         SonicFrameView view{};
         view.focus = -1;
         view.native_options = true;
+        view.horizontal_screens = true;
         return view;
     }
     static uint64_t last_special_scene_ns = 0;
@@ -979,6 +989,22 @@ bool sonic_upload_pc_raster(FrontendPresentation& p, int screen, int lcd,
     return false;
 }
 
+void sonic_upload_native_texture(FrontendPresentation& p, int screen,
+                                 const uint32_t* pixels, int width) {
+    float old_width = 0;
+    auto*& texture = p.textures[screen];
+    if (!texture || !SDL_GetTextureSize(texture, &old_width, nullptr) || old_width != width) {
+        auto* replacement = SDL_CreateTexture(p.renderers[screen], SDL_PIXELFORMAT_ARGB8888,
+            SDL_TEXTUREACCESS_STREAMING, width, kScreenHeight);
+        if (!replacement) return;
+        SDL_SetTextureScaleMode(replacement, g_sonic_pc.filter == 1
+            ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST);
+        if (texture) SDL_DestroyTexture(texture);
+        texture = replacement;
+    }
+    SDL_UpdateTexture(texture, nullptr, pixels, width * sizeof(uint32_t));
+}
+
 void sonic_upload_screen(FrontendPresentation& p, int screen, int lcd, const uint32_t* pixels,
                          int width, bool edge_smoothing, bool allow_raster) {
     p.raster_ready[screen] = false;
@@ -992,7 +1018,7 @@ void sonic_upload_screen(FrontendPresentation& p, int screen, int lcd, const uin
         if (p.edge_ready[screen]) return;
     }
     p.edge_ready[screen] = false;
-    SDL_UpdateTexture(p.textures[screen], nullptr, pixels, width * sizeof(uint32_t));
+    sonic_upload_native_texture(p, screen, pixels, width);
 }
 
 const uint32_t* sonic_opening_foreground(std::vector<uint32_t>& pixels,

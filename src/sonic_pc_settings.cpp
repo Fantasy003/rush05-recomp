@@ -86,7 +86,8 @@ void sonic_pc_load(const std::string& path) {
         bounded("border",2,g_sonic_pc.border);
         bounded("menu_language",1,g_sonic_pc.menu_language);
         bounded("game_language",1,g_sonic_pc.game_language);
-        bounded("aspect_mode",1,g_sonic_pc.aspect_mode);
+        bounded("aspect_mode",static_cast<int>(kSonicAspectWidths.size()) - 1,g_sonic_pc.aspect_mode);
+        bounded("hd_textures",1,g_sonic_pc.hd_textures);
         bounded("frame_rate",2,g_sonic_pc.frame_rate);
         bounded("dual_monitors",1,g_sonic_pc.dual_monitors);
         bounded("dual_monitors_inverted",1,g_sonic_pc.dual_monitors_inverted);
@@ -128,6 +129,7 @@ bool sonic_pc_save(const std::string& path) {
                 << "\nmenu_language = " << g_sonic_pc.menu_language
                 << "\ngame_language = " << g_sonic_pc.game_language
                 << "\naspect_mode = " << g_sonic_pc.aspect_mode
+                << "\nhd_textures = " << g_sonic_pc.hd_textures
                 << "\nframe_rate = " << g_sonic_pc.frame_rate
                 << "\ndual_monitors = " << g_sonic_pc.dual_monitors
                 << "\ndual_monitors_inverted = " << g_sonic_pc.dual_monitors_inverted

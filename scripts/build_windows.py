@@ -49,10 +49,19 @@ def unpack_archive(archive, directory):
 
 
 def apply_patches(nds, ui):
-    for checkout, name in ((nds, "ndsrecomp-runner.patch"), (ui, "recomp-ui.patch")):
+    patches = (
+        (nds, "ndsrecomp-runner.patch"),
+        (nds, "sonic-display.patch"),
+        (ui, "recomp-ui.patch"),
+        (ui, "sonic-options-ui.patch"),
+    )
+    for checkout, name in patches:
+        # Dependency archives are staged inside the project by default. Apply
+        # relative to the archive root, independent of the outer Git checkout.
+        env = os.environ | {"GIT_CEILING_DIRECTORIES": str(checkout.parent)}
         subprocess.run(
             ["git", "apply", "--whitespace=nowarn", str(PROJECT / "patches" / name)],
-            cwd=checkout, check=True,
+            cwd=checkout, env=env, check=True,
         )
     # ARM state can dispatch only to word-aligned addresses. Filter invalid
     # roots before a function walk splits on them. See NOTICE for the report.

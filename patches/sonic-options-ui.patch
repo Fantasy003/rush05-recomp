@@ -1,0 +1,62 @@
+--- a/src/recomp_runtime_ui.h
++++ b/src/recomp_runtime_ui.h
+@@ -201,6 +201,8 @@
+ 
+ int recomp_runtime_ui_is_open(const RecompRuntimeUi *ui);
+ void recomp_runtime_ui_open(RecompRuntimeUi *ui);
++/* Open a host-owned menu directly to one of its named sections. */
++int recomp_runtime_ui_open_section(RecompRuntimeUi *ui, const char *section);
+ void recomp_runtime_ui_close(RecompRuntimeUi *ui);
+ 
+ /* Returns non-zero when the input belongs to the menu. */
+--- a/src/common/recomp_runtime_ui.c
++++ b/src/common/recomp_runtime_ui.c
+@@ -88,6 +88,18 @@
+     ui->in_section = 0;
+     ui->row_index = 0;
+     visibility(ui, 1);
++}
++
++int recomp_runtime_ui_open_section(RecompRuntimeUi *ui, const char *section) {
++    if (!ui || !section) return 0;
++    for (size_t i = 0; i < ui->section_count; ++i) {
++        if (strcmp(ui->sections[i], section) != 0) continue;
++        recomp_runtime_ui_open(ui);
++        ui->section_index = i;
++        ui->in_section = 1;
++        return 1;
++    }
++    return 0;
+ }
+ 
+ void recomp_runtime_ui_close(RecompRuntimeUi *ui) {
+@@ -509,11 +521,14 @@
+     #define RGB8(c) (((uint32_t)((c).r * 255.0f) << 16) | \
+                      ((uint32_t)((c).g * 255.0f) << 8) | \
+                      (uint32_t)((c).b * 255.0f))
+-    const uint32_t white = RGB8(theme.text), muted = RGB8(theme.text_muted);
+-    const uint32_t accent = RGB8(theme.accent2), panel = RGB8(theme.panel);
+-    const uint32_t selected = RGB8(theme.control_hovered);
+-    const uint32_t disabled = RGB8(theme.text_muted);
+-    const uint32_t border = RGB8(theme.border);
++    const int sonic_options = ui->config.theme && strcmp(ui->config.theme, "sonic-options") == 0;
++    const uint32_t white = sonic_options ? 0xffffff : RGB8(theme.text);
++    const uint32_t muted = sonic_options ? 0xccf2f3 : RGB8(theme.text_muted);
++    const uint32_t accent = sonic_options ? 0x74f8d6 : RGB8(theme.accent2);
++    const uint32_t panel = sonic_options ? 0x092c45 : RGB8(theme.panel);
++    const uint32_t selected = sonic_options ? 0x136b78 : RGB8(theme.control_hovered);
++    const uint32_t disabled = sonic_options ? 0x8aa4af : RGB8(theme.text_muted);
++    const uint32_t border = sonic_options ? 0x33899d : RGB8(theme.border);
+ 
+     /* This presentation's own default dim is 130/255. */
+     const float dim = 130.0f * ui->dim / RECOMP_RUNTIME_UI_DEFAULT_DIM;
+@@ -523,7 +538,8 @@
+          (unsigned)(238.0f * ui->opacity));
+     outline(pixels,width,height,pitch,panel_x,panel_y,panel_w,panel_h,
+             scale,accent);
+-    const char *title = ui->config.title ? ui->config.title : "Settings";
++    const char *title = sonic_options && ui->in_section ? ui->sections[ui->section_index]
++        : ui->config.title ? ui->config.title : "Settings";
+     const char *subtitle = ui->config.subtitle;
+     const int title_w = text_width(title, scale);
+     const int subtitle_w = text_width(subtitle, scale);

@@ -18,7 +18,7 @@ struct SonicPcPreferences {
     int border = 0;        // 0 original, 1 black, 2 graphite frame
     int menu_language = 1; // 0 English, 1 Spanish
     int game_language = 0;
-    int aspect_mode = 0;   // 0 stacked, 1 choose layout to fit the display
+    int aspect_mode = 0;   // 0 original, 1 16:9, 2 21:9
     int frame_rate = 1;    // 0 = 30, 1 = native (~60), 2 = blended up to ~120
     int dual_monitors = 0;
     int dual_monitors_inverted = 0;
@@ -34,15 +34,22 @@ struct SonicPcPreferences {
     std::array<int,12> buttons{};
     std::array<int,kSonicMenuActionCount> menu_keys{};
     std::array<int,kSonicMenuActionCount> menu_buttons{};
+    int hd_textures = 0;
 };
 inline constexpr std::array<uint16_t, 8> kSonicRasterHeights{
     192, 240, 480, 560, 720, 1080, 1440, 2160
 };
+inline constexpr int kSonic720pPreset = 4;
+inline constexpr std::array<uint16_t, 3> kSonicAspectWidths{256, 342, 448};
+extern SonicPcPreferences g_sonic_pc;
+inline int sonic_texture_raster_preset() {
+    return g_sonic_pc.hd_textures && g_sonic_pc.internal_resolution < kSonic720pPreset
+        ? kSonic720pPreset : g_sonic_pc.internal_resolution;
+}
 inline constexpr int sonic_camera_fov_percent(int choice) {
     return 100 + 10 * choice;
 }
 inline constexpr int kSonicCameraFovMaxChoice = 5;
-extern SonicPcPreferences g_sonic_pc;
 SonicPcPreferences sonic_pc_defaults();
 void sonic_pc_load(const std::string& path);
 bool sonic_pc_save(const std::string& path);

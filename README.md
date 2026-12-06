@@ -21,6 +21,21 @@ This repository contains the project source, runtime patches, and build tooling.
 
 This is a work in progress. The Windows build and startup path have been tested. Compatibility across the full campaign, special stages, and multiplayer is unverified. The shipped configuration has networking disabled.
 
+## Display and in-game options
+
+Open **Options** from the main menu to find **Display**, **Controls**, and
+**Gameplay** beside the original options. Select a row with the mouse or press
+the control bound to Nintendo DS **R** to open the settings. Esc also opens
+these settings during play.
+
+**HD Textures** locally scales decoded 3D textures by 4× with xBR and uses a
+720p minimum 3D raster when OpenGL 4.3 compute is available. **Widescreen**
+(16:9) and **Ultrawide** (21:9) show more of the stage in Single Screen mode.
+Changing HD Textures or Aspect takes effect after restarting the game. The
+wider camera caps the combined aspect and FOV at a 512-pixel world span to
+fit the stage tile maps. Dual-screen and unsupported scenes retain their
+original proportions.
+
 ## v28 settings and Linux build
 
 In **PC Settings → Gameplay → Performance Governor**, choose On or Off and restart the game. The governor defaults to On. It can cap display transfer at 1080p and reduce internal 3D rendering to 720p under sustained load. Your selected resolution preset stays saved.
