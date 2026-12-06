@@ -74,6 +74,7 @@ SonicScene sonic_current_scene(uint32_t* scene_work = nullptr) {
     bool zone_dialog = false;
     SonicScene special_scene = SonicScene::Other;
     SonicScene overlay_scene = SonicScene::Other;
+    uint32_t overlay_work = 0;
     for (unsigned task = 0; task < tasks.size(); task += task_stride) {
         const uint32_t update = read_task_word(task + 0x08);
         // The Special Stage stores its work in shared pointers. The finish
@@ -133,11 +134,16 @@ SonicScene sonic_current_scene(uint32_t* scene_work = nullptr) {
                 match->scene == SonicScene::ZonePause || match->scene == SonicScene::Options))
                 return match->scene;
             if (match->scene == SonicScene::Options) continue;
-            if (overlay_scene == SonicScene::Other) overlay_scene = match->scene;
+            if (overlay_scene == SonicScene::Other) {
+                overlay_scene = match->scene;
+                overlay_work = data;
+            }
         }
     }
-    if (overlay_scene == SonicScene::ZoneMap && zone_dialog) return SonicScene::ZoneDialog;
-    if (overlay_scene != SonicScene::Other) return overlay_scene;
+    if (overlay_scene != SonicScene::Other) {
+        if (scene_work) *scene_work = overlay_work;
+        return overlay_scene == SonicScene::ZoneMap && zone_dialog ? SonicScene::ZoneDialog : overlay_scene;
+    }
     if (special_scene != SonicScene::Other) return special_scene;
     if (boss_epilogue) return SonicScene::BossVictory;
     if (!stage_intro && !player) return SonicScene::Other;
@@ -512,7 +518,8 @@ public:
         if (active() && (task_ != task || work_ != work)) reset();
         const uint32_t stage = sonic_arm9_word(0x022c4578u);
         // The stage timer flag clears before results while the camera is still live.
-        const bool normal_act = (stage & 0x70u) == 0u && (stage & 3u) != 0u &&
+        const bool stage_playing = (stage & 3u) != 0u || sonic_current_scene() == SonicScene::Gameplay;
+        const bool normal_act = (stage & 0x70u) == 0u && stage_playing &&
             bus_debug_read8(9, 0x022c457cu) < 7 &&
             bus_debug_read8(9, 0x022c457du) < 2;
         if (!normal_act) {
@@ -581,6 +588,7 @@ struct SonicFrameView {
     bool special_stage_play = false;
     bool special_stage_tap = false;
     bool native_options = false;
+    int canvas_width = 0;
 
     uint8_t foreground_layers() const {
         // OBJ plus BG1 for the Special Stage's scrolling instructions.
@@ -643,9 +651,9 @@ void sonic_predict_lcd(SonicFrameView& view, int published_lcd) {
 }
 
 SonicFrameView sonic_frame_view(bool separate, bool menu_open, int main_lcd,
-                               uint64_t now_ns) {
-    uint32_t scene_work = 0;
-    const SonicScene scene = sonic_current_scene(&scene_work);
+                               uint64_t now_ns, SonicScene& scene, uint32_t& scene_work) {
+    scene_work = 0;
+    scene = sonic_current_scene(&scene_work);
     // Both publisher logos are live on opposite LCDs during the native
     // splash task. Give the first one 2.5 seconds before switching LCDs.
     static bool was_splash = false;
