@@ -449,7 +449,10 @@ public:
             int64_t anchor = valid_player
                 ? static_cast<int32_t>(sonic_arm9_word(player + 0x10u + offset)) - origin
                 : native_extent / 2;
-            // Zoom around the player's actual position in the native view.
+            // Extend the native horizontal camera symmetrically. Using
+            // the player's changing lead as the widescreen anchor amplifies
+            // every change between running, looking around and boosting.
+            if (axis == 0 && render_width_ > 256) anchor = native_extent / 2;
             anchor = std::clamp<int64_t>(anchor, 0, native_extent);
             const int64_t extra = native_extent ? anchor * (extent - native_extent) / native_extent : 0;
             const int64_t low = static_cast<int32_t>(sonic_arm9_word(base + 0x4cu + offset));
@@ -588,7 +591,7 @@ struct SonicFrameView {
     bool special_stage_play = false;
     bool special_stage_tap = false;
     bool native_options = false;
-    int canvas_width = 0;
+
 
     uint8_t foreground_layers() const {
         // OBJ plus BG1 for the Special Stage's scrolling instructions.

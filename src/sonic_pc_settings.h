@@ -41,6 +41,8 @@ inline constexpr std::array<uint16_t, 8> kSonicRasterHeights{
 };
 inline constexpr int kSonic720pPreset = 4;
 inline constexpr std::array<uint16_t, 3> kSonicAspectWidths{256, 342, 448};
+struct SonicAspectRatio { int width, height; };
+inline constexpr std::array<SonicAspectRatio, 3> kSonicAspectRatios{{{4, 3}, {16, 9}, {21, 9}}};
 extern SonicPcPreferences g_sonic_pc;
 inline int sonic_texture_raster_preset() {
     return g_sonic_pc.hd_textures && g_sonic_pc.internal_resolution < kSonic720pPreset

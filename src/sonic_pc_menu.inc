@@ -79,15 +79,10 @@ void sonic_pc_window_pixels(int& width, int& height, bool separate = false) {
     width = sizes[g_sonic_pc.resolution][0];
     height = sizes[g_sonic_pc.resolution][1];
     if (g_sonic_pc.screen_mode && !separate) {
-        if (g_sonic_pc.aspect_mode == 0) {
-            if (!height) height = 192 * 3;
-            height -= height % 3;
-            width = height * 4 / 3;
-        } else {
-            if (!height) height = 720;
-            height -= height % 9;
-            width = height * (g_sonic_pc.aspect_mode == 2 ? 21 : 16) / 9;
-        }
+        const auto aspect = kSonicAspectRatios[g_sonic_pc.aspect_mode];
+        if (!height) height = g_sonic_pc.aspect_mode == 0 ? 576 : 720;
+        height -= height % aspect.height;
+        width = height * aspect.width / aspect.height;
         return;
     }
     if (width) return;
