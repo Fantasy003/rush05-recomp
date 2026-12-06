@@ -54,7 +54,8 @@ SonicScene sonic_current_scene(uint32_t* scene_work = nullptr) {
         {0x022eb5d1u, 0x022eb5d1u, 0x022ebe99u, SonicScene::Selection}, // Time Attack select
         {0x022cf5d5u, 0x022cf689u, 0x022cf899u, SonicScene::PublisherSplash},
         {0x022d5c31u, 0x022d6379u, 0x022d682du, SonicScene::OpeningAnimation},
-        {0x022d4af9u, 0x022d4c29u, 0x022d4d69u, SonicScene::TitleScreen},
+        // 0x022d49a1 owns the title artwork during the exit fade.
+        {0x022d49a1u, 0x022d4c29u, 0x022d4d69u, SonicScene::TitleScreen},
     };
     constexpr unsigned task_stride = 0x1c;
     const uint8_t act = bus_debug_read8(9, 0x022c457du);
