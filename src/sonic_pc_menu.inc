@@ -196,7 +196,7 @@ std::vector<RecompRuntimeUiItem> sonic_build_menu_items() {
     choice("sonic.aspect_mode", Display, sonic_text("Aspect","Proporcion"),
            sonic_text("Wider play area in Single Screen. Reopen game.","Area de juego mas ancha en una pantalla. Volve a abrir."), kSonicAspectModes);
     choice("sonic.frame_rate", Display, sonic_text("Frame rate","FPS"),
-           sonic_text("120 FPS blends on 120 Hz displays.","120 FPS mezcla cuadros a 120 Hz."), kSonicFrameRates);
+           sonic_text("120 FPS requires a 120 Hz or faster display.","120 FPS requiere una pantalla de 120 Hz o mas."), kSonicFrameRates);
     choice("sonic.dual_monitors", Display, sonic_text("Dual monitors","Dos monitores"),
            sonic_text("One DS screen per monitor. Reopen game.","Una LCD por monitor. Volve a abrir."),
            kSonicOffOnChoices);

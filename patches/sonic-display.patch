@@ -191,7 +191,61 @@
      presentation.sample_scale =
          stage >= 2u ? 1 : presentation.configured_sample_scale;
      nds_gpu2d_set_hd_emit(target_scale > 1u && presentation.gl_top);
-@@ -2447,8 +2476,6 @@
+@@ -1920,6 +1949,8 @@
+ }
+
+ // Opt-in diagnostic timestamps for successful primary-display submissions.
++constexpr uint64_t kSonic120HzIntervalNs = 1'000'000'000ull / 120u;
++
+ enum class SonicPresentType { Native, Blended, Repeated };
+ struct SonicPresentSample {
+     uint64_t deadline;
+@@ -2265,10 +2296,19 @@
+         }
+     }
+     ticks.swap += SDL_GetPerformanceCounter() - swap_start;
+-    // Preserve the cadence after a small overrun, without issuing a catch-up burst.
+-    p.history_due_ns = std::max(due + p.history_interval_ns,
+-                                submitted + p.history_interval_ns * 9 / 10);
+-    p.history_blend_next = p.history_blends && !p.history_blend_next;
++    if (p.history_interval_ns == kSonic120HzIntervalNs) {
++        // Keep the 120 Hz clock independent of short slips in submission.
++        // Expired slots are skipped instead of being submitted in a burst.
++        const uint64_t last = SDL_GetTicksNS();
++        const uint64_t steps = (std::max(due, last) - due) / p.history_interval_ns + 1;
++        p.history_due_ns = due + steps * p.history_interval_ns;
++        if (p.history_blends && (steps & 1u))
++            p.history_blend_next = !p.history_blend_next;
++    } else {
++        p.history_due_ns = std::max(due + p.history_interval_ns,
++                                    submitted + p.history_interval_ns * 9 / 10);
++        p.history_blend_next = p.history_blends && !p.history_blend_next;
++    }
+ #if defined(NDS_HAVE_COMPUTE_RENDERER)
+     nds_compute_host_make_current();
+ #endif
+@@ -2295,6 +2335,10 @@
+         const uint64_t start = SDL_GetPerformanceCounter();
+         if (sonic_service_history(state.presentation, cutoff, true, state.ticks))
+             state.elapsed += SDL_GetPerformanceCounter() - start;
++    }
++    void wait_until(uint64_t deadline) {
++        while (sonic_service_history(presentation, deadline, true, ticks)) {}
++        wait_for_presentation(deadline);
+     }
+     FrontendPresentation& presentation;
+     PresentationTicks ticks{};
+@@ -2328,7 +2372,8 @@
+         // A late producer frame usually spends that runway instead of
+         // repeating a displayed image.
+         const auto& primary = p.history[0];
+-        if (primary.following < 0 &&
++        const bool can_repeat = interval == kSonic120HzIntervalNs && !blends;
++        if (!can_repeat && primary.following < 0 &&
+             (primary.queued < 0 || primary.pan_lcd[primary.shown] < 0 ||
+              primary.pan_lcd[primary.queued] < 0)) return;
+         const uint64_t start = SDL_GetPerformanceCounter();
+@@ -2447,8 +2492,6 @@
          ticks.draw += gl_ticks.draw;
          ticks.swap += gl_ticks.swap;
          ++ticks.native_presents;
@@ -200,7 +254,7 @@
          uint64_t start = SDL_GetPerformanceCounter();
          SDL_UpdateTexture(presentation.textures[1], nullptr, bottom_pixels,
                            bottom_width * sizeof(uint32_t));
-@@ -2473,7 +2500,7 @@
+@@ -2473,7 +2516,7 @@
      }
      g_sonic_main_screen=nds_gpu2d_presented_main_screen();
      g_sonic_player_active = view.player;
@@ -209,7 +263,7 @@
      const bool menu_open = runtime_ui && recomp_runtime_ui_is_open(runtime_ui);
      const bool stack_screens = view.stack_screens;
      const int focus = view.focus;
-@@ -2493,18 +2520,48 @@
+@@ -2493,18 +2536,48 @@
              presentation.monitor_lcds = monitors;
          }
      }
@@ -266,7 +320,7 @@
      if (!presentation.separate && (presentation.sonic_logical_width != layout.width ||
                                    presentation.sonic_logical_height != layout.height ||
                                    presentation.sonic_fills_output != layout.fill_output)) {
-@@ -2520,26 +2577,30 @@
+@@ -2520,26 +2593,30 @@
          presentation.sonic_fills_output = layout.fill_output;
      }
      if (presentation.separate) {
@@ -301,7 +355,7 @@
      const bool use_history = history_interval_ns != 0;
      if (use_history) {
          // A readback can occupy the main thread. Give a nearby display slot
-@@ -2554,7 +2615,9 @@
+@@ -2554,7 +2631,9 @@
                                          bottom_pixels, bottom_width,
                                          !menu_open && !virtual_stylus_visible)
              : nullptr;
@@ -311,7 +365,7 @@
          if (view.menu_art) {
              const auto* foreground = nds_gpu2d_menu_foreground();
              if (foreground && !presentation.menu_foreground) {
-@@ -2580,8 +2643,7 @@
+@@ -2580,8 +2659,7 @@
                  if (view.opening_art || view.special_intro_art) {
                      // The composited foreground owns raster slot 1. The logo uses
                      // its native texture, which must not reset that raster.
@@ -321,7 +375,7 @@
                  } else {
                      sonic_upload_screen(presentation, 1, 0, top_pixels,
                          top_width, smooth_edges && !view.character_art, false);
-@@ -2592,10 +2654,18 @@
+@@ -2592,10 +2670,18 @@
              sonic_upload_screen(presentation, 0, 0, camera_pixels ? camera_pixels : top_pixels,
                                  top_width, smooth_edges, !menu_open && !camera_pixels);
          if (menu_art_ready && view.character_art)
@@ -343,7 +397,7 @@
          if (view.stage_ready_art) {
              const int art_lcd = 1 - focus;
              sonic_upload_screen(presentation, art_lcd, art_lcd,
-@@ -2627,44 +2697,133 @@
+@@ -2627,44 +2713,133 @@
              }
          }
          const uint8_t background = g_sonic_pc.border == 2 ? 20 : 0;
@@ -495,7 +549,7 @@
              }
              if (virtual_stylus_visible)
                  draw_virtual_stylus(renderer, bottom_rect, virtual_stylus_x, virtual_stylus_y);
-@@ -2675,7 +2834,7 @@
+@@ -2675,7 +2850,7 @@
              const auto labels = sonic_stage_ready_labels(nds_gpu2d_framebuffer(1 - focus));
              if (!presentation.focus_panel) {
                  presentation.focus_panel = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
@@ -504,7 +558,7 @@
              }
              // Linear filtering can sample past the label rectangle. Initialize
              // a transparent pixel on every side of it in the shared texture.
-@@ -2694,21 +2853,79 @@
+@@ -2694,21 +2869,79 @@
                  const SDL_FRect dest{float(screen.x + screen.w - 83), float(screen.y + 48), 79, 54};
                  SDL_RenderTexture(renderer, presentation.focus_panel, &sample, &dest);
              }
@@ -595,7 +649,7 @@
              const auto* pixels = nds_gpu2d_framebuffer(view.panel_lcd);
              const SDL_Rect region{0,0,crop.w,crop.h};
              const SDL_FRect sample{0,0,float(crop.w),float(crop.h)};
-@@ -2716,6 +2933,8 @@
+@@ -2716,6 +2949,8 @@
                      pixels + crop.y * 256 + crop.x, 256 * sizeof(uint32_t)))
                  SDL_RenderTexture(renderer, presentation.focus_panel, &sample, &dest);
          }
@@ -604,7 +658,7 @@
          if (view.title_prompt) {
              const auto& crop = kSonicTitlePromptSource;
              const auto* start_pixels = nds_gpu2d_framebuffer(1) + crop.y * 256 + crop.x;
-@@ -2749,7 +2968,7 @@
+@@ -2749,7 +2984,7 @@
                  }
                  if (!presentation.focus_panel)
                      presentation.focus_panel = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
@@ -613,7 +667,7 @@
                  const SDL_Rect region{0, 0, crop.w, crop.h};
                  if (presentation.focus_panel && SDL_UpdateTexture(presentation.focus_panel, &region,
                          button_pixels.data(), crop.w * sizeof(uint32_t))) {
-@@ -2820,6 +3039,8 @@
+@@ -2820,6 +3055,8 @@
  #endif
          if (lcd >= 0) {
              render_screen(presentation, monitor, screen_rect);
@@ -622,7 +676,7 @@
              if (lcd == 1 && virtual_stylus_visible)
                  draw_virtual_stylus(renderer, screen_rect, virtual_stylus_x, virtual_stylus_y);
              if (monitor == 0)
-@@ -2965,9 +3186,13 @@
+@@ -2965,9 +3202,13 @@
          static_cast<unsigned>(options.supersampling),
          static_cast<unsigned>(options.antialiasing),
          static_cast<unsigned>(options.internal_resolution));
@@ -639,7 +693,7 @@
      if (!nds_gpu3d_set_output_width(output_width)) {
          std::fprintf(stderr,
                       "[sdl] adaptive 3D width %u is unavailable\n",
-@@ -3007,19 +3232,22 @@
+@@ -3007,19 +3248,22 @@
      // something can consume them.
      nds_gpu2d_set_hd_emit(initial_internal_resolution > 1 &&
                            presentation.gl_top);
@@ -668,7 +722,7 @@
      } else if ((presentation.gl_top || options.adaptive_screens ||
                  options.internal_resolution > 1 ||
                  nds_gpu3d_renderer_policy() == NdsGpu3dRendererPolicy::Compute) &&
-@@ -3105,7 +3333,7 @@
+@@ -3105,7 +3349,7 @@
      std::fprintf(stderr,
          "[sdl] controls: gamepad=Player 1 | bottom mouse=touch | "
          "arrows=D-pad | Z=A X=B | A=Y S=X | Q=L W=R | "
@@ -677,7 +731,7 @@
          options.tab_turbo ? " | hold Tab=turbo" : "");
      if (options.relative_mouse_touch) {
          std::fprintf(stderr,
-@@ -3192,6 +3420,7 @@
+@@ -3192,6 +3436,7 @@
      uint16_t controller_pressed = 0;
      uint16_t mouse_pressed = 0;
      unsigned title_start_frames = 0;
@@ -685,7 +739,7 @@
      uint16_t mph_prime_pressed = 0;
      // Left analog stick mapped to the D-pad (movement in MPH, menus
      // everywhere), kept separate from button-event state so a wobbling
-@@ -3201,7 +3430,8 @@
+@@ -3201,7 +3446,8 @@
          nds_set_key_mask(static_cast<uint16_t>(
              0x0FFFu &
              ~(keyboard_pressed | controller_pressed | mouse_pressed |
@@ -695,7 +749,7 @@
      };
      publish_keys();
      nds_set_touch(0, 0, false);
-@@ -3213,6 +3443,7 @@
+@@ -3213,6 +3459,7 @@
          return sonic_apply_pc_video(presentation, options, &previous);
      };
      runtime_menu_state.apply_internal_resolution = [&](int preset, int) {
@@ -703,7 +757,7 @@
          if (presentation.gl_top || options.adaptive_screens || options.internal_resolution != 1)
              return false;
          const int active_preset = presentation.pc_governor_stage >= 2u
-@@ -3220,6 +3451,7 @@
+@@ -3220,6 +3467,7 @@
          const bool applied = active_preset == presentation.pc_raster_preset ||
              sonic_apply_internal_resolution(active_preset, presentation.pc_raster_preset, presentation);
          if (applied) {
@@ -711,7 +765,7 @@
              presentation.pc_raster_preset = active_preset;
              for (int screen = 0; screen < 2; ++screen) {
                  if (presentation.raster_textures[screen]) SDL_DestroyTexture(presentation.raster_textures[screen]);
-@@ -3239,8 +3471,7 @@
+@@ -3239,8 +3487,7 @@
      g_sonic_menu=&runtime_menu_state;
      runtime_menu_state.items = sonic_build_menu_items();
      RecompRuntimeUiConfig runtime_menu_config{};
@@ -721,7 +775,7 @@
      runtime_menu_config.navigation_help = g_sonic_menu_help;
      runtime_menu_config.text_edit_help = g_sonic_text_help;
      runtime_menu_config.items = runtime_menu_state.items.data();
-@@ -3260,6 +3491,7 @@
+@@ -3260,6 +3507,7 @@
      RecompRuntimeUi* runtime_ui =
          recomp_runtime_ui_create(&runtime_menu_config);
      runtime_menu_state.ui=runtime_ui;
@@ -729,7 +783,7 @@
      if (!runtime_ui) { std::fprintf(stderr, "[sdl] runtime menu unavailable\n"); }
      bool compute_failed = false;
      bool mouse_down = false;
-@@ -3276,7 +3508,7 @@
+@@ -3276,7 +3524,7 @@
      MphTouchSequence mph_touch_sequence{};
      float mph_virtual_x = 128.0f;
      float mph_virtual_y = 96.0f;
@@ -738,7 +792,7 @@
      // Right stick + triggers drive Prime Controls camera aim and fire,
      // engaging while used and idling back out so the touchscreen and menus
      // keep working when the sticks rest.
-@@ -3565,8 +3797,14 @@
+@@ -3565,8 +3813,14 @@
          std::getenv("NDS_FRONTEND_SELFTEST_RELATIVE_MOUSE") != nullptr;
      const uint64_t relative_mouse_selftest_start_vblank =
          environment_u64("NDS_FRONTEND_SELFTEST_RELATIVE_MOUSE_VBLANK");
@@ -754,7 +808,7 @@
      bool audio_queue_error = false;
      uint64_t audio_presentation_epoch = nds_spu_presentation_epoch();
      bool turbo_pressed = false;
-@@ -3620,10 +3858,9 @@
+@@ -3620,10 +3874,9 @@
      uint32_t audio_min_queue = std::numeric_limits<uint32_t>::max();
      uint32_t audio_max_queue = 0;
      bool sonic_menu_paused=false;
@@ -767,7 +821,7 @@
      uint64_t host_key_presses = 0;
      uint64_t host_touch_presses = 0;
      int last_touch_event_x = -1;
-@@ -4002,13 +4239,19 @@
+@@ -4002,13 +4255,19 @@
                  RecompRuntimeUiInput menu_input{};
                  const SDL_Scancode scancode = sdl_event_scancode(event);
                  const bool was_open = runtime_menu_open();
@@ -788,7 +842,7 @@
                      recomp_runtime_ui_handle_input(
                          runtime_ui, menu_input, event.type == SDL_KEYDOWN,
                          event.key.repeat)) {
-@@ -4076,7 +4319,6 @@
+@@ -4076,7 +4335,6 @@
                          }
                          blend_cache.lcd_mask = 0;
                          sonic_reset_history(presentation);
@@ -796,7 +850,7 @@
                          // A load re-primes the machine, so it also opens a new
                          // digest epoch: it is the only alignment point two
                          // independently launched processes share, since
-@@ -4178,13 +4420,13 @@
+@@ -4178,13 +4436,13 @@
                      if(event.type==SDL_CONTROLLERBUTTONDOWN)sonic_capture_binding(runtime_menu_state,false,button);
                      continue;
                  }
@@ -816,7 +870,7 @@
                      recomp_runtime_ui_handle_input(
                          runtime_ui, menu_input,
                          event.type == SDL_CONTROLLERBUTTONDOWN, false)) {
-@@ -4224,6 +4466,21 @@
+@@ -4224,6 +4482,21 @@
                      publish_keys();
                  }
              }
@@ -838,7 +892,7 @@
              if (runtime_menu_open() &&
                  (event.type == SDL_MOUSEBUTTONDOWN ||
                   event.type == SDL_MOUSEBUTTONUP ||
-@@ -4234,6 +4491,16 @@
+@@ -4234,6 +4507,16 @@
                  event.type == SDL_MOUSEBUTTONDOWN &&
                  event.button.button == SDL_BUTTON_LEFT &&
                  event.button.windowID == presentation.window_ids[0];
@@ -855,7 +909,7 @@
              if (primary_left_down && g_sonic_title_button.w) {
                  const auto& button = g_sonic_title_button;
                  if (event.button.x >= button.x && event.button.x < button.x + button.w &&
-@@ -4253,7 +4520,7 @@
+@@ -4253,7 +4536,7 @@
                  primary_left_down ||
                  (bottom_left_down && mph_prime_unified_window_focus);
              const SDL_Rect top_hit = sonic_screen_rect(0);
@@ -864,7 +918,7 @@
              const NdsLogicalRect stacked_top_screen{
                  top_hit.x, top_hit.y, g_sonic_focus_screen == 1 ? 0 : top_hit.w, top_hit.h};
              const NdsLogicalRect stacked_bottom_touch{
-@@ -4439,7 +4706,7 @@
+@@ -4439,7 +4722,7 @@
              focus_release_pending = false;
          }
 
@@ -873,7 +927,7 @@
          mph_pad_frame_x = 0;
          mph_pad_frame_y = 0;
          if (controller) {
-@@ -4738,6 +5005,9 @@
+@@ -4738,6 +5021,9 @@
              sonic_menu_paused=sonic_pause_wanted;
          }
          if(sonic_menu_paused)SDL_Delay(10);
@@ -883,7 +937,7 @@
          const int frame_rate = g_sonic_pc.frame_rate;
          const bool wants_blending = frame_rate == 2 || (frame_rate == 1 && legacy_interpolation);
          if (sonic_menu_paused || turbo_active || frame_rate == 0)
-@@ -4746,9 +5016,11 @@
+@@ -4746,9 +5032,11 @@
              const bool was_continuous = continuous_camera.active();
              const bool was_centered = continuous_camera.centered();
              const int previous_fov = continuous_camera.fov_percent();
@@ -897,7 +951,7 @@
              if (was_continuous != continuous_camera.active() ||
                  was_centered != continuous_camera.centered() ||
                  previous_fov != continuous_camera.fov_percent()) {
-@@ -4808,8 +5080,11 @@
+@@ -4808,8 +5096,11 @@
              }
          }
 
@@ -911,7 +965,7 @@
          if (mouse_down || touch_release_pending)
              ++touch_frames_held;
          if (touch_release_pending && touch_frames_held >= 2) {
-@@ -4842,26 +5117,65 @@
+@@ -4842,26 +5133,65 @@
          // presentation deadlines so the intermediate frame is visible for
          // roughly half a frame, then maintain audio backpressure separately.
          const int published_lcd = nds_gpu2d_presented_main_screen();
@@ -987,7 +1041,30 @@
                      view.player = view.player || rings;
                      view.focus = 1 - lcd;
                      view.pan_gameplay = false;
-@@ -4900,7 +5214,7 @@
+@@ -4882,14 +5212,17 @@
+         }
+         sonic_present_trace_gameplay = view.player && !sonic_menu_paused;
+ #if defined(NDS_HAVE_SDL3)
+-        const bool buffered_gameplay = frame_rate != 0 && view.player &&
+-            !sonic_menu_paused && !turbo_active && !presentation.gl_top &&
+-            !(frame_rate == 1 && legacy_interpolation);
++        const bool display_at_120 = frame_rate == 2 && interpolation_active &&
++            !sonic_menu_paused && !turbo_active;
++        const bool buffered_presentation = frame_rate != 0 &&
++            (view.player || display_at_120) && !sonic_menu_paused && !turbo_active &&
++            !presentation.gl_top && !(frame_rate == 1 && legacy_interpolation);
+ #else
+-        const bool buffered_gameplay = false;
++        const bool display_at_120 = false;
++        const bool buffered_presentation = false;
+ #endif
+         const bool wall_paced = !sonic_menu_paused && !turbo_active &&
+-            (buffered_gameplay || interpolation_active || !audio || audio_queue_error);
++            (buffered_presentation || interpolation_active || !audio || audio_queue_error);
+         if (wall_paced) {
+             if (!real_deadline_ns || ready_ns > real_deadline_ns + 2 * frame_duration_ns)
+                 real_deadline_ns = ready_ns;
+@@ -4900,7 +5233,7 @@
          }
          const uint64_t blend_deadline_ns = real_deadline_ns > half_frame_ns
              ? real_deadline_ns - half_frame_ns : 0;
@@ -996,7 +1073,7 @@
                                          (shown_frames & 1u) == 0;
          const uint32_t* const native_top = nds_gpu2d_framebuffer(0);
          const uint32_t* top_pixels = native_top;
-@@ -4918,8 +5232,47 @@
+@@ -4918,8 +5251,47 @@
          else if (nds_gpu2d_direct_present_frame_active())
              top_width = nds_gpu3d_output_width();
          if (options.adaptive_screens & NDS_ADAPTIVE_BOTTOM)
@@ -1046,7 +1123,7 @@
          phase_adaptive_ticks +=
              SDL_GetPerformanceCounter() - adaptive_start;
          observe_top_black_bands(native_top, shown_frames);
-@@ -4940,16 +5293,22 @@
+@@ -4940,16 +5312,21 @@
          // presenter is excluded above; direct-present frames are excluded
          // again per frame because their top surface lives on the GPU.
          NdsGpu2dPcRasterFrame hd_layers{};
@@ -1055,6 +1132,9 @@
              !runtime_menu_open() && nds_gpu3d_pc_raster_texture() &&
 -            (((blend_lcds & 1u) && nds_gpu2d_pc_raster_frame(0, &hd_layers)) ||
 -             ((blend_lcds & 2u) && nds_gpu2d_pc_raster_frame(1, &hd_layers)));
+-        const uint64_t history_interval_ns = !buffered_gameplay ? 0 :
+-            interpolation_active ? half_frame_ns : frame_duration_ns;
+-        if (!buffered_gameplay || (presentation.history_due_ns &&
 +            (((blend_lcds & 1u) && nds_gpu2d_pc_raster_frame(0, &hd_layers, top_width)) ||
 +             ((blend_lcds & 2u) && nds_gpu2d_pc_raster_frame(1, &hd_layers,
 +                view.character_art ? kScreenWidth : bottom_width)));
@@ -1062,19 +1142,17 @@
 +        // layout. Averaging adjacent frames can draw two positions during
 +        // fast motion and combine different LCD/scene transitions.
 +        const bool blend_display = interpolation_active && title_wide_width == kScreenWidth;
-         const uint64_t history_interval_ns = !buffered_gameplay ? 0 :
--            interpolation_active ? half_frame_ns : frame_duration_ns;
-+            interpolation_active && (!wide_canvas || presentation.pc_governor_stage == 0)
-+                ? half_frame_ns : frame_duration_ns;
-         if (!buffered_gameplay || (presentation.history_due_ns &&
++        const uint64_t history_interval_ns = !buffered_presentation ? 0 :
++            display_at_120 ? kSonic120HzIntervalNs : frame_duration_ns;
++        if (!buffered_presentation || (presentation.history_due_ns &&
              presentation.history_interval_ns != history_interval_ns))
              sonic_reset_history(presentation);
 -        if (!buffered_gameplay && !high_resolution_3d && interpolation_active &&
-+        if (!buffered_gameplay && !high_resolution_3d && blend_display &&
++        if (!buffered_presentation && !high_resolution_3d && blend_display &&
              blend_cache.lcd_mask == blend_lcds && wall_paced &&
              !nds_gpu2d_direct_present_frame_active() &&
              (!(blend_lcds & 1u) || blend_cache.widths[0] == top_width) &&
-@@ -5000,7 +5359,7 @@
+@@ -5000,7 +5377,7 @@
                  mph_prime_virtual_stylus || generic_virtual_stylus,
                  mph_virtual_x, mph_virtual_y,
                  savestate_notice.empty() ? nullptr : savestate_notice.c_str(),
@@ -1083,7 +1161,39 @@
              if (!presentation_ticks.ok) {
                  compute_failed = true;
                  running = false;
-@@ -5097,9 +5456,11 @@
+@@ -5013,7 +5390,12 @@
+             synthetic_presents += presentation_ticks.blended_presents;
+             fps_frames += presentation_ticks.native_presents + presentation_ticks.blended_presents +
+                           presentation_ticks.repeated_presents;
+-        } else if (wall_paced) {
++        }
++        if (display_at_120) {
++            // Hold the DS frame budget even when audio has no backpressure.
++            // Service display slots while waiting for the next DS frame.
++            display_pump.wait_until(real_deadline_ns);
++        } else if (!present_this_frame && wall_paced) {
+             wait_for_presentation(real_deadline_ns);
+         }
+         // Keep the digest tied to guest frames, even when every other
+@@ -5021,7 +5403,7 @@
+         record_frame_digest(shown_frames, top_pixels, top_width,
+                             bottom_pixels, bottom_width,
+                             nds_gpu2d_direct_present_frame_active());
+-        if (!buffered_gameplay && interpolation_active && wall_paced &&
++        if (!buffered_presentation && interpolation_active && wall_paced &&
+             !nds_gpu2d_direct_present_frame_active()) {
+             if (blend_lcds & 1u) cache_presented_frame(blend_cache, 0, top_pixels, top_width);
+             if (blend_lcds & 2u) cache_presented_frame(blend_cache, 1, bottom_pixels, bottom_width);
+@@ -5052,7 +5434,7 @@
+             // At 2160p allow two more DS frames of queued audio to absorb
+             // brief GPU stalls without changing the internal raster preset.
+             const uint32_t queue_limit = audio_pace_floor +
+-                ((interpolation_active || buffered_gameplay) && wall_paced ? blend_audio_headroom : 0u) +
++                ((interpolation_active || buffered_presentation) && wall_paced ? blend_audio_headroom : 0u) +
+                 (buffer_4k_audio ? kAudioFrequency / 30 : 0u);
+             queued = drain_audio(
+                 audio, audio_queue, audio_started, queue_limit, audio_queue_error,
+@@ -5097,9 +5479,11 @@
          governor_last_compute_map_ns =
              current_gpu3d_profile.compute_readback_ns;
          NdsPerfGovernorSample governor_sample{};
@@ -1097,7 +1207,7 @@
          governor_sample.drain_ms =
              static_cast<double>(frame_drain_ticks) * 1000.0 /
              static_cast<double>(frequency);
-@@ -5113,15 +5474,21 @@
+@@ -5113,15 +5497,21 @@
          // The drain is only a headroom signal when it is actually the pacing
          // sleep this frame: no device, pre-playback and turbo frames all read
          // ~0 for reasons that have nothing to do with load.
@@ -1122,7 +1232,19 @@
              if (!applied) {
                  // Nothing was mutated by the failed apply, so the previously
                  // installed stage is still the live one. Report that stage and
-@@ -5653,3 +6020,6 @@
+@@ -5181,8 +5571,9 @@
+             const double seconds = static_cast<double>(counter - fps_start) /
+                                    static_cast<double>(frequency);
+             const double fps = static_cast<double>(fps_frames) / seconds;
+-            const std::string fps_text =
+-                std::to_string(fps).substr(0, 4) + " FPS";
++            char fps_buffer[32]{};
++            std::snprintf(fps_buffer, sizeof fps_buffer, "%.1f FPS", fps);
++            const std::string fps_text(fps_buffer);
+             const std::string governor_text =
+                 perf_governor.apply_failed
+                     ? " - Gov disabled (apply failed, S" +
+@@ -5653,3 +6044,6 @@
      return "{\"active\":0}";
  #endif
  }

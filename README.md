@@ -17,7 +17,7 @@ This repository contains the project source, runtime patches, and build tooling.
 2. [ndsrecomp](https://github.com/RetroPortingToolKit/ndsrecomp) uses the separately supplied [rushrecomp](https://github.com/Tekkra-Pi/rushrecomp) analysis configs to locate ARM and Thumb code. It translates that code ahead of time to C, with dispatch tables that map guest program counters to the resulting host functions. The alignment guard rejects invalid ARM entry points that would otherwise round down and loop.
 3. MinGW compiles the generated C and links the banks into the Windows runner. The runner provides the DS memory map, CPU scheduling, graphics, audio, touch input, and save devices. Guest code outside the static banks can use the runtime's instruction interpreter. The original ROM supplies game resources during play.
 4. The runner boots directly with FreeBIOS and generated firmware. A runtime patch exposes the LCD HBlank status bit used by the original game's scanline polling code.
-5. SDL3 presents the output and handles Windows input. **Single Screen** follows the active DS display in supported gameplay. **Widescreen** and **Ultrawide** keep the selected aspect through gameplay, menus, and results in Single Screen mode. The 30/60/120 FPS settings control presentation. The 120 option adds blended frames on supported displays while the game's logic runs at DS timing.
+5. SDL3 presents the output and handles Windows input. **Single Screen** follows the active DS display in supported gameplay. **Widescreen** and **Ultrawide** keep the selected aspect through gameplay, menus, and results in Single Screen mode. The 30/60/120 FPS settings control presentation. On a display set to 120 Hz or higher, 120 FPS schedules display frames every 8.33 ms while the game runs at DS timing. Widescreen and Ultrawide reuse the latest complete frame for extra display slots. Original can blend nearby frames.
 
 This is a work in progress. The Windows build and startup path have been tested. Compatibility across the full campaign, special stages, and multiplayer is unverified. The shipped configuration has networking disabled.
 
@@ -40,7 +40,7 @@ setting applies to 3D rendering in all three aspect modes.
 
 ## v28 settings and Linux build
 
-In **PC Settings → Gameplay → Performance Governor**, choose On or Off and restart the game. The governor defaults to On. It can cap display transfer at 1080p and reduce internal 3D rendering to 720p under sustained load. Your selected resolution preset stays saved.
+In **PC Settings → Gameplay → Performance Governor**, choose On or Off and restart the game. The governor defaults to On. It can cap display transfer and reduce internal 3D resolution under sustained load. In Widescreen and Ultrawide, severe overload can reduce the raster to 192p while the selected presentation rate stays active. Your selected resolution preset stays saved.
 
 The Linux x64 build passed the performance governor, LCD routing, and PC settings tests under Ubuntu WSL. Linux desktop compatibility is still being tested. A graphical session is required to play. Extract the Linux package, then run `./play.sh "/path/to/Sonic Rush (USA).nds"` from the extracted directory. For an unpackaged build, run `./SonicRush` with the same ROM argument.
 
