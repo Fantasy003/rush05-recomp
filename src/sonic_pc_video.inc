@@ -476,6 +476,12 @@ public:
         }
         native_camera_phase_ = false;
         render_origin_valid_ = true;
+        const uint32_t scroll = sonic_arm9_word(camera + 0x18u);
+        const auto world_tile = [](uint32_t origin, uint16_t offset) {
+            return ((static_cast<int32_t>(origin) >> 8) + static_cast<int16_t>(offset)) >> 3;
+        };
+        nds_gpu2d_latch_sonic_stage_origin(world_tile(render_origins_[0], scroll),
+                                         world_tile(render_origins_[1], scroll >> 16));
     }
 
     static void restore_render_origin() {
@@ -1090,7 +1096,8 @@ const uint32_t* sonic_opening_foreground(std::vector<uint32_t>& pixels,
 }
 
 void sonic_draw_special_intro(SDL_Renderer* renderer, SDL_Texture* artwork,
-                              SDL_Texture* foreground, const SDL_Rect& screen) {
+                              SDL_Texture* foreground, const SDL_Rect& screen,
+                              const SDL_Rect& canvas) {
     const auto position = [&](SDL_FRect rect) {
         const float sx = screen.w / 256.0f;
         const float sy = screen.h / 192.0f;
@@ -1098,7 +1105,7 @@ void sonic_draw_special_intro(SDL_Renderer* renderer, SDL_Texture* artwork,
                          rect.w * sx, rect.h * sy};
     };
     const SDL_FRect striped_edge{0, 0, 4, 192};
-    const SDL_FRect backdrop = position({0, 0, 256, 192});
+    const SDL_FRect backdrop{float(canvas.x), float(canvas.y), float(canvas.w), float(canvas.h)};
     SDL_RenderTexture(renderer, artwork, &striped_edge, &backdrop);
     const SDL_FRect logo{0, 39, 256, 119};
     const SDL_FRect logo_dest = position({5, 50, 169, 76});
