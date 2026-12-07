@@ -713,18 +713,36 @@
      // Right stick + triggers drive Prime Controls camera aim and fire,
      // engaging while used and idling back out so the touchscreen and menus
      // keep working when the sticks rest.
-@@ -3620,8 +3842,9 @@
+@@ -3565,8 +3787,14 @@
+         std::getenv("NDS_FRONTEND_SELFTEST_RELATIVE_MOUSE") != nullptr;
+     const uint64_t relative_mouse_selftest_start_vblank =
+         environment_u64("NDS_FRONTEND_SELFTEST_RELATIVE_MOUSE_VBLANK");
++    const bool sonic_rom = options.savestate_rom_sha1 ==
++        "bc617530bb9b6e4179f2e54d7816c38676812dde";
++    const bool sonic_direct_boot = sonic_rom && options.boot_mode == NdsBootMode::Direct;
+     bool audio_started = false;
+-    uint32_t audio_start_threshold = kAudioStartFrames;
++    // Sonic Rush boots directly into the publisher sequence. Charging the
++    // firmware boot buffer here slows that sequence while the queue glides
++    // down to its normal playback size.
++    uint32_t audio_start_threshold = sonic_direct_boot ? kAudioQueueFrames : kAudioStartFrames;
+     bool audio_queue_error = false;
+     uint64_t audio_presentation_epoch = nds_spu_presentation_epoch();
+     bool turbo_pressed = false;
+@@ -3620,10 +3848,9 @@
      uint32_t audio_min_queue = std::numeric_limits<uint32_t>::max();
      uint32_t audio_max_queue = 0;
      bool sonic_menu_paused=false;
 -    bool was_native_options = false;
      SonicContinuousCamera continuous_camera;
+-    const bool camera_supported = options.savestate_rom_sha1 ==
+-        "bc617530bb9b6e4179f2e54d7816c38676812dde";
 +    std::vector<uint32_t> wide_crop;
 +    unsigned incomplete_wide_frames = 0;
-     const bool camera_supported = options.savestate_rom_sha1 ==
-         "bc617530bb9b6e4179f2e54d7816c38676812dde";
      uint64_t host_key_presses = 0;
-@@ -4002,13 +4225,19 @@
+     uint64_t host_touch_presses = 0;
+     int last_touch_event_x = -1;
+@@ -4002,13 +4229,19 @@
                  RecompRuntimeUiInput menu_input{};
                  const SDL_Scancode scancode = sdl_event_scancode(event);
                  const bool was_open = runtime_menu_open();
@@ -745,7 +763,7 @@
                      recomp_runtime_ui_handle_input(
                          runtime_ui, menu_input, event.type == SDL_KEYDOWN,
                          event.key.repeat)) {
-@@ -4076,7 +4305,6 @@
+@@ -4076,7 +4309,6 @@
                          }
                          blend_cache.lcd_mask = 0;
                          sonic_reset_history(presentation);
@@ -753,7 +771,7 @@
                          // A load re-primes the machine, so it also opens a new
                          // digest epoch: it is the only alignment point two
                          // independently launched processes share, since
-@@ -4178,13 +4406,13 @@
+@@ -4178,13 +4410,13 @@
                      if(event.type==SDL_CONTROLLERBUTTONDOWN)sonic_capture_binding(runtime_menu_state,false,button);
                      continue;
                  }
@@ -773,7 +791,7 @@
                      recomp_runtime_ui_handle_input(
                          runtime_ui, menu_input,
                          event.type == SDL_CONTROLLERBUTTONDOWN, false)) {
-@@ -4224,6 +4452,21 @@
+@@ -4224,6 +4456,21 @@
                      publish_keys();
                  }
              }
@@ -795,7 +813,7 @@
              if (runtime_menu_open() &&
                  (event.type == SDL_MOUSEBUTTONDOWN ||
                   event.type == SDL_MOUSEBUTTONUP ||
-@@ -4234,6 +4477,16 @@
+@@ -4234,6 +4481,16 @@
                  event.type == SDL_MOUSEBUTTONDOWN &&
                  event.button.button == SDL_BUTTON_LEFT &&
                  event.button.windowID == presentation.window_ids[0];
@@ -812,7 +830,7 @@
              if (primary_left_down && g_sonic_title_button.w) {
                  const auto& button = g_sonic_title_button;
                  if (event.button.x >= button.x && event.button.x < button.x + button.w &&
-@@ -4253,7 +4506,7 @@
+@@ -4253,7 +4510,7 @@
                  primary_left_down ||
                  (bottom_left_down && mph_prime_unified_window_focus);
              const SDL_Rect top_hit = sonic_screen_rect(0);
@@ -821,7 +839,7 @@
              const NdsLogicalRect stacked_top_screen{
                  top_hit.x, top_hit.y, g_sonic_focus_screen == 1 ? 0 : top_hit.w, top_hit.h};
              const NdsLogicalRect stacked_bottom_touch{
-@@ -4439,7 +4692,7 @@
+@@ -4439,7 +4696,7 @@
              focus_release_pending = false;
          }
  
@@ -830,12 +848,12 @@
          mph_pad_frame_x = 0;
          mph_pad_frame_y = 0;
          if (controller) {
-@@ -4746,9 +4999,11 @@
+@@ -4746,9 +5003,11 @@
              const bool was_continuous = continuous_camera.active();
              const bool was_centered = continuous_camera.centered();
              const int previous_fov = continuous_camera.fov_percent();
 -            continuous_camera.update(camera_supported && g_sonic_pc.continuous_camera &&
-+            continuous_camera.update(camera_supported && (g_sonic_pc.continuous_camera || title_wide_width > 256) &&
++            continuous_camera.update(sonic_rom && (g_sonic_pc.continuous_camera || title_wide_width > 256) &&
                  g_sonic_pc.screen_mode && !presentation.separate && !presentation.gl_top,
 -                g_sonic_pc.centralize_camera != 0, sonic_camera_fov_percent(g_sonic_pc.camera_fov));
 +                g_sonic_pc.continuous_camera && g_sonic_pc.centralize_camera,
@@ -844,7 +862,7 @@
              if (was_continuous != continuous_camera.active() ||
                  was_centered != continuous_camera.centered() ||
                  previous_fov != continuous_camera.fov_percent()) {
-@@ -4808,8 +5063,11 @@
+@@ -4808,8 +5067,11 @@
              }
          }
  
@@ -858,7 +876,7 @@
          if (mouse_down || touch_release_pending)
              ++touch_frames_held;
          if (touch_release_pending && touch_frames_held >= 2) {
-@@ -4842,26 +5100,63 @@
+@@ -4842,26 +5104,63 @@
          // presentation deadlines so the intermediate frame is visible for
          // roughly half a frame, then maintain audio backpressure separately.
          const int published_lcd = nds_gpu2d_presented_main_screen();
@@ -932,7 +950,7 @@
                      view.player = view.player || rings;
                      view.focus = 1 - lcd;
                      view.pan_gameplay = false;
-@@ -4900,7 +5195,7 @@
+@@ -4900,7 +5199,7 @@
          }
          const uint64_t blend_deadline_ns = real_deadline_ns > half_frame_ns
              ? real_deadline_ns - half_frame_ns : 0;
@@ -941,7 +959,7 @@
                                          (shown_frames & 1u) == 0;
          const uint32_t* const native_top = nds_gpu2d_framebuffer(0);
          const uint32_t* top_pixels = native_top;
-@@ -4918,8 +5213,47 @@
+@@ -4918,8 +5217,47 @@
          else if (nds_gpu2d_direct_present_frame_active())
              top_width = nds_gpu3d_output_width();
          if (options.adaptive_screens & NDS_ADAPTIVE_BOTTOM)
@@ -991,7 +1009,7 @@
          phase_adaptive_ticks +=
              SDL_GetPerformanceCounter() - adaptive_start;
          observe_top_black_bands(native_top, shown_frames);
-@@ -4940,16 +5274,21 @@
+@@ -4940,16 +5278,21 @@
          // presenter is excluded above; direct-present frames are excluded
          // again per frame because their top surface lives on the GPU.
          NdsGpu2dPcRasterFrame hd_layers{};
@@ -1017,7 +1035,7 @@
              blend_cache.lcd_mask == blend_lcds && wall_paced &&
              !nds_gpu2d_direct_present_frame_active() &&
              (!(blend_lcds & 1u) || blend_cache.widths[0] == top_width) &&
-@@ -5000,7 +5339,7 @@
+@@ -5000,7 +5343,7 @@
                  mph_prime_virtual_stylus || generic_virtual_stylus,
                  mph_virtual_x, mph_virtual_y,
                  savestate_notice.empty() ? nullptr : savestate_notice.c_str(),
@@ -1026,7 +1044,7 @@
              if (!presentation_ticks.ok) {
                  compute_failed = true;
                  running = false;
-@@ -5653,3 +5992,6 @@
+@@ -5653,3 +5996,6 @@
      return "{\"active\":0}";
  #endif
  }
