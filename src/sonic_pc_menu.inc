@@ -56,7 +56,10 @@ constexpr const char* kSonicMenuSpanishActions[kSonicMenuActionCount] = {
 };
 const char* kSonicViews[] = {"NDS", "Single Screen"};
 const char* kSonicAspectModes[3]{};
-const char* const kSonicFrameRates[] = {"30 FPS", "60 FPS", "120 FPS"};
+const char* const kSonicFrameRates[] = {"30 FPS", "60 FPS", "120 FPS", "144 FPS"};
+const char* const kSonicHudInsetLabels[] = {"0 px", "8 px", "16 px", "24 px", "32 px"};
+const char* const kSonicGapLabels[] = {"0 px", "8 px", "16 px", "32 px", "64 px"};
+const char* kSonicLayoutLabels[3]{};
 const char* kSonicWindows[3]{};
 const char* kSonicResolutions[] = {"Auto", "640 x 480", "800 x 600",
     "1024 x 768", "1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3840 x 2160"};
@@ -86,8 +89,10 @@ void sonic_pc_window_pixels(int& width, int& height, bool separate = false) {
         return;
     }
     if (width) return;
-    width = g_sonic_pc.screen_mode ? 768 : 512;
-    height = g_sonic_pc.screen_mode ? 576 : 768;
+    const int gap = separate ? 0 : kSonicLcdGaps[g_sonic_pc.lcd_gap];
+    const bool side_by_side = !separate && g_sonic_pc.lcd_layout == 2;
+    width = 2 * (side_by_side ? 2 * kScreenWidth + gap : kScreenWidth);
+    height = 2 * (side_by_side ? kScreenHeight : 2 * kScreenHeight + gap);
 }
 const char* sonic_pad_button_name(int button) {
     switch(button) {
@@ -196,18 +201,36 @@ std::vector<RecompRuntimeUiItem> sonic_build_menu_items() {
     choice("sonic.aspect_mode", Display, sonic_text("Aspect","Proporcion"),
            sonic_text("Wider play area in Single Screen. Reopen game.","Area de juego mas ancha en una pantalla. Volve a abrir."), kSonicAspectModes);
     choice("sonic.frame_rate", Display, sonic_text("Frame rate","FPS"),
-           sonic_text("120 FPS requires a 120 Hz or faster display.","120 FPS requiere una pantalla de 120 Hz o mas."), kSonicFrameRates);
+           sonic_text("High FPS needs a matching display refresh rate.","Los FPS altos requieren un monitor compatible."), kSonicFrameRates);
     choice("sonic.dual_monitors", Display, sonic_text("Dual monitors","Dos monitores"),
            sonic_text("One DS screen per monitor. Reopen game.","Una LCD por monitor. Volve a abrir."),
            kSonicOffOnChoices);
     choice("sonic.dual_monitors_inverted", Display, sonic_text("Invert screens","Invertir pantallas"),
            sonic_text("Swap monitors when both screens are shown.","Cambia de monitor cada LCD visible."),
            kSonicOffOnChoices);
+    kSonicLayoutLabels[0] = "Auto";
+    kSonicLayoutLabels[1] = sonic_text("Stacked","Vertical");
+    kSonicLayoutLabels[2] = sonic_text("Side by side","Horizontal");
+    choice("sonic.lcd_layout", Display, sonic_text("LCD layout","Pantallas"),
+           sonic_text("Layout when both LCDs share a window.","Orden de ambas LCD en una ventana."), kSonicLayoutLabels);
+    choice("sonic.lcd_gap", Display, sonic_text("LCD gap","Espacio LCD"),
+           sonic_text("Distance between the two LCDs.","Distancia entre ambas LCD."), kSonicGapLabels);
+    choice("sonic.hud_inset", Display, sonic_text("HUD inset","Margen HUD"),
+           sonic_text("Left margin for rings, boost and lives in wide play.","Margen de anillos, impulso y vidas."), kSonicHudInsetLabels);
     for (unsigned i : kSonicGameplayOrder) {
         std::snprintf(g_sonic_key_ids[i],sizeof(g_sonic_key_ids[i]),"sonic.key.%u",i);
         action(g_sonic_key_ids[i], Keyboard, g_sonic_key_labels[i],
                sonic_text("Confirm, then press a key.","Acepta y pulsa una tecla."));
     }
+    kSonicLayoutLabels[0] = "Auto";
+    kSonicLayoutLabels[1] = sonic_text("Stacked","Vertical");
+    kSonicLayoutLabels[2] = sonic_text("Side by side","Horizontal");
+    choice("sonic.lcd_layout", Display, sonic_text("LCD layout","Pantallas"),
+           sonic_text("Layout when both LCDs share a window.","Orden de ambas LCD en una ventana."), kSonicLayoutLabels);
+    choice("sonic.lcd_gap", Display, sonic_text("LCD gap","Espacio LCD"),
+           sonic_text("Distance between the two LCDs.","Distancia entre ambas LCD."), kSonicGapLabels);
+    choice("sonic.hud_inset", Display, sonic_text("HUD inset","Margen HUD"),
+           sonic_text("Left margin for rings, boost and lives in wide play.","Margen de anillos, impulso y vidas."), kSonicHudInsetLabels);
     for (unsigned i : kSonicGameplayOrder) {
         std::snprintf(g_sonic_pad_ids[i],sizeof(g_sonic_pad_ids[i]),"sonic.pad.%u",i);
         action(g_sonic_pad_ids[i], Gamepad, g_sonic_pad_labels[i],
@@ -272,6 +295,9 @@ int* sonic_menu_preference(const char* key) {
     if (std::strcmp(key,"sonic.game_language")==0) return &g_sonic_pc.game_language;
     if (std::strcmp(key,"sonic.aspect_mode")==0) return &g_sonic_pc.aspect_mode;
     if (std::strcmp(key,"sonic.hd_textures")==0) return &g_sonic_pc.hd_textures;
+    if (std::strcmp(key,"sonic.hud_inset")==0) return &g_sonic_pc.hud_inset;
+    if (std::strcmp(key,"sonic.lcd_layout")==0) return &g_sonic_pc.lcd_layout;
+    if (std::strcmp(key,"sonic.lcd_gap")==0) return &g_sonic_pc.lcd_gap;
     if (std::strcmp(key,"sonic.frame_rate")==0) return &g_sonic_pc.frame_rate;
     if (std::strcmp(key,"sonic.dual_monitors")==0) return &g_sonic_pc.dual_monitors;
     if (std::strcmp(key,"sonic.dual_monitors_inverted")==0) return &g_sonic_pc.dual_monitors_inverted;
@@ -311,7 +337,7 @@ int runtime_menu_set_value(void* context,const RecompRuntimeUiItem* item,int val
         return 1;
     }
     *preference = value;
-    if (preference == &g_sonic_pc.performance_governor ||
+    if (preference == &g_sonic_pc.hud_inset || preference == &g_sonic_pc.performance_governor ||
         preference == &g_sonic_pc.trick_button_jumps ||
         preference == &g_sonic_pc.continuous_camera ||
         preference == &g_sonic_pc.centralize_camera ||
@@ -462,7 +488,7 @@ void runtime_menu_save(void* context) {
                                 state->presentation_changed;
     state->presentation_changed = false;
     const bool battle_notice = state->battle_changed;
-    const bool refresh_notice = state->frame_rate_changed && g_sonic_pc.frame_rate == 2 &&
+    const bool refresh_notice = state->frame_rate_changed && g_sonic_pc.frame_rate >= 2 &&
                                 state->supports_high_refresh && !state->supports_high_refresh();
     state->game_language_changed = false;
     state->frame_rate_changed = false;
@@ -479,7 +505,7 @@ void runtime_menu_save(void* context) {
             : sonic_text("Saved. Reopen the game.","Guardado. Volve a abrir el juego."));
     }
     else if (restart_notice) recomp_runtime_ui_set_status(state->ui,sonic_text("Applies next launch","Se aplica al reabrir"));
-    else if (refresh_notice) recomp_runtime_ui_set_status(state->ui,sonic_text("120 Hz needed. Using 60 FPS.","Faltan 120 Hz. Se usan 60 FPS."));
+    else if (refresh_notice) recomp_runtime_ui_set_status(state->ui,sonic_text("Higher refresh needed. Using 60 FPS.","Faltan Hz. Se usan 60 FPS."));
     else recomp_runtime_ui_set_status(state->ui,sonic_text("Saved","Guardado"));
 }
 bool sonic_capture_binding(RuntimeMenuState& state,bool keyboard,int code) {

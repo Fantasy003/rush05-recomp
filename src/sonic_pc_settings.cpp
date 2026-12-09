@@ -88,7 +88,10 @@ void sonic_pc_load(const std::string& path) {
         bounded("game_language",1,g_sonic_pc.game_language);
         bounded("aspect_mode",static_cast<int>(kSonicAspectWidths.size()) - 1,g_sonic_pc.aspect_mode);
         bounded("hd_textures",1,g_sonic_pc.hd_textures);
-        bounded("frame_rate",2,g_sonic_pc.frame_rate);
+        bounded("frame_rate",kSonicDisplayRates.size()-1,g_sonic_pc.frame_rate);
+        bounded("hud_inset",kSonicHudInsets.size()-1,g_sonic_pc.hud_inset);
+        bounded("lcd_gap",kSonicLcdGaps.size()-1,g_sonic_pc.lcd_gap);
+        bounded("lcd_layout",2,g_sonic_pc.lcd_layout);
         bounded("dual_monitors",1,g_sonic_pc.dual_monitors);
         bounded("dual_monitors_inverted",1,g_sonic_pc.dual_monitors_inverted);
         bounded("performance_governor",1,g_sonic_pc.performance_governor);
@@ -130,6 +133,9 @@ bool sonic_pc_save(const std::string& path) {
                 << "\ngame_language = " << g_sonic_pc.game_language
                 << "\naspect_mode = " << g_sonic_pc.aspect_mode
                 << "\nhd_textures = " << g_sonic_pc.hd_textures
+                << "\nhud_inset = " << g_sonic_pc.hud_inset
+                << "\nlcd_gap = " << g_sonic_pc.lcd_gap
+                << "\nlcd_layout = " << g_sonic_pc.lcd_layout
                 << "\nframe_rate = " << g_sonic_pc.frame_rate
                 << "\ndual_monitors = " << g_sonic_pc.dual_monitors
                 << "\ndual_monitors_inverted = " << g_sonic_pc.dual_monitors_inverted

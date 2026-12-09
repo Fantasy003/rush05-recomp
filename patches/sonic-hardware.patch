@@ -1,0 +1,816 @@
+--- a/runner/src/io.cpp
++++ b/runner/src/io.cpp
+@@ -6,6 +6,7 @@
+
+ #include <algorithm>
+ #include <atomic>
++#include <cmath>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
+@@ -346,6 +347,27 @@
+ // ARM9 integer math coprocessor. DIV/SQRT are asynchronous hardware units:
+ // every control/operand write restarts a completion event, BUSY remains set
+ // until that event, and result registers retain their previous value meanwhile.
++constexpr uint32_t kArm9IoBase = 0x04000000u;
++constexpr uint32_t DIVCNT = kArm9IoBase + 0x280u;
++constexpr uint32_t DIV_NUMER_L = kArm9IoBase + 0x290u;
++constexpr uint32_t DIV_NUMER_H = kArm9IoBase + 0x294u;
++constexpr uint32_t DIV_DENOM_L = kArm9IoBase + 0x298u;
++constexpr uint32_t DIV_DENOM_H = kArm9IoBase + 0x29Cu;
++constexpr uint32_t DIV_RESULT_L = kArm9IoBase + 0x2A0u;
++constexpr uint32_t DIV_RESULT_H = kArm9IoBase + 0x2A4u;
++constexpr uint32_t DIVREM_RESULT_L = kArm9IoBase + 0x2A8u;
++constexpr uint32_t DIVREM_RESULT_H = kArm9IoBase + 0x2ACu;
++constexpr uint32_t SQRTCNT = kArm9IoBase + 0x2B0u;
++constexpr uint32_t SQRT_RESULT = kArm9IoBase + 0x2B4u;
++constexpr uint32_t SQRT_PARAM_L = kArm9IoBase + 0x2B8u;
++constexpr uint32_t SQRT_PARAM_H = kArm9IoBase + 0x2BCu;
++constexpr uint16_t kMathBusy = 1u << 15;
++constexpr uint16_t kDivideByZero = 1u << 14;
++constexpr uint16_t kDivisionMode = 3u;
++constexpr uint16_t kSquareRootMode = 1u;
++constexpr unsigned kShortDivisionCycles = 18;
++constexpr unsigned kLongDivisionCycles = 34;
++constexpr unsigned kSquareRootCycles = 13;
+ uint16_t g_divcnt = 0;
+ uint32_t g_div_numer[2] = {};
+ uint32_t g_div_denom[2] = {};
+@@ -403,15 +425,15 @@
+ }
+
+ void start_div() {
+-    g_divcnt |= 0x8000u;
++    g_divcnt |= kMathBusy;
+     g_div_deadline = active_system_timestamp() +
+-                     ((g_divcnt & 0x3u) == 0u ? 18u : 34u);
++                     ((g_divcnt & kDivisionMode) == 0u ? kShortDivisionCycles : kLongDivisionCycles);
+     nds_reschedule_slice(g_div_deadline);
+ }
+
+ void finish_div() {
+-    g_divcnt &= ~0xC000u;
+-    switch (g_divcnt & 0x3u) {
++    g_divcnt &= ~(kMathBusy | kDivideByZero);
++    switch (g_divcnt & kDivisionMode) {
+         case 0: {
+             const int32_t num = as_s32(g_div_numer[0]);
+             const int32_t den = as_s32(g_div_denom[0]);
+@@ -420,7 +442,8 @@
+                 g_div_quot[1] = num < 0 ? 0xFFFFFFFFu : 0u;
+                 store_s64(g_div_rem, static_cast<int64_t>(num));
+             } else if (num == INT32_MIN && den == -1) {
+-                store_s64(g_div_quot, static_cast<int64_t>(0x80000000u));
++                store_s64(g_div_quot, -static_cast<int64_t>(INT32_MIN));
++                store_s64(g_div_rem, 0);
+             } else {
+                 store_s64(g_div_quot, static_cast<int64_t>(num / den));
+                 store_s64(g_div_rem, static_cast<int64_t>(num % den));
+@@ -460,55 +483,50 @@
+         }
+     }
+     if ((g_div_denom[0] | g_div_denom[1]) == 0u)
+-        g_divcnt |= 0x4000u;
++        g_divcnt |= kDivideByZero;
+ }
+
+ void start_sqrt() {
+-    g_sqrtcnt |= 0x8000u;
+-    g_sqrt_deadline = active_system_timestamp() + 13u;
++    g_sqrtcnt |= kMathBusy;
++    g_sqrt_deadline = active_system_timestamp() + kSquareRootCycles;
+     nds_reschedule_slice(g_sqrt_deadline);
+ }
+
+ void finish_sqrt() {
+-    g_sqrtcnt &= ~0x8000u;
+-    uint64_t val = (g_sqrtcnt & 1u) ? words_u64(g_sqrt_val)
+-                                     : uint64_t{g_sqrt_val[0]};
+-    const uint32_t nbits = (g_sqrtcnt & 1u) ? 32u : 16u;
+-    const uint32_t topshift = (g_sqrtcnt & 1u) ? 62u : 30u;
+-    uint32_t res = 0;
+-    uint64_t rem = 0;
+-    for (uint32_t i = 0; i < nbits; ++i) {
+-        rem = (rem << 2u) + ((val >> topshift) & 3u);
+-        val <<= 2u;
+-        res <<= 1u;
+-        const uint32_t prod = (res << 1u) + 1u;
+-        if (rem >= prod) { rem -= prod; ++res; }
+-    }
+-    g_sqrt_res = res;
++    g_sqrtcnt &= ~kMathBusy;
++    const uint64_t operand = (g_sqrtcnt & kSquareRootMode)
++        ? words_u64(g_sqrt_val) : g_sqrt_val[0];
++    // Binary64 can round a value just below a perfect square up to it.
++    // Clamp before squaring so UINT64_MAX cannot produce 2^32 squared.
++    uint64_t root = std::min<uint64_t>(UINT32_MAX,
++        static_cast<uint64_t>(std::sqrt(static_cast<double>(operand))));
++    if (root * root > operand) --root;
++    else if (root < UINT32_MAX && (root + 1) * (root + 1) <= operand) ++root;
++    g_sqrt_res = static_cast<uint32_t>(root);
+ }
+
+ uint32_t math_reg_read32(uint32_t addr) {
+     switch (addr) {
+-        case 0x04000280u: return g_divcnt;
+-        case 0x04000290u: return g_div_numer[0];
+-        case 0x04000294u: return g_div_numer[1];
+-        case 0x04000298u: return g_div_denom[0];
+-        case 0x0400029Cu: return g_div_denom[1];
+-        case 0x040002A0u: return g_div_quot[0];
+-        case 0x040002A4u: return g_div_quot[1];
+-        case 0x040002A8u: return g_div_rem[0];
+-        case 0x040002ACu: return g_div_rem[1];
+-        case 0x040002B0u: return g_sqrtcnt;
+-        case 0x040002B4u: return g_sqrt_res;
+-        case 0x040002B8u: return g_sqrt_val[0];
+-        case 0x040002BCu: return g_sqrt_val[1];
++        case DIVCNT: return g_divcnt;
++        case DIV_NUMER_L: return g_div_numer[0];
++        case DIV_NUMER_H: return g_div_numer[1];
++        case DIV_DENOM_L: return g_div_denom[0];
++        case DIV_DENOM_H: return g_div_denom[1];
++        case DIV_RESULT_L: return g_div_quot[0];
++        case DIV_RESULT_H: return g_div_quot[1];
++        case DIVREM_RESULT_L: return g_div_rem[0];
++        case DIVREM_RESULT_H: return g_div_rem[1];
++        case SQRTCNT: return g_sqrtcnt;
++        case SQRT_RESULT: return g_sqrt_res;
++        case SQRT_PARAM_L: return g_sqrt_val[0];
++        case SQRT_PARAM_H: return g_sqrt_val[1];
+         default: return 0;
+     }
+ }
+
+ bool math_addr(uint32_t addr) {
+-    return (addr >= 0x04000280u && addr < 0x04000284u) ||
+-           (addr >= 0x04000290u && addr < 0x040002C0u);
++    return (addr >= DIVCNT && addr < DIVCNT + sizeof(uint32_t)) ||
++           (addr >= DIV_NUMER_L && addr < SQRT_PARAM_H + sizeof(uint32_t));
+ }
+
+ void math_reg_write(uint32_t addr, uint32_t value, uint32_t width) {
+@@ -519,14 +537,24 @@
+     const uint32_t bits = raw_mask << shift;
+     auto merge = [&](uint32_t old) { return (old & ~bits) | ((value << shift) & bits); };
+     switch (base) {
+-        case 0x04000280u: g_divcnt = static_cast<uint16_t>(merge(g_divcnt)); start_div(); break;
+-        case 0x04000290u: g_div_numer[0] = merge(g_div_numer[0]); start_div(); break;
+-        case 0x04000294u: g_div_numer[1] = merge(g_div_numer[1]); start_div(); break;
+-        case 0x04000298u: g_div_denom[0] = merge(g_div_denom[0]); start_div(); break;
+-        case 0x0400029Cu: g_div_denom[1] = merge(g_div_denom[1]); start_div(); break;
+-        case 0x040002B0u: g_sqrtcnt = static_cast<uint16_t>(merge(g_sqrtcnt)); start_sqrt(); break;
+-        case 0x040002B8u: g_sqrt_val[0] = merge(g_sqrt_val[0]); start_sqrt(); break;
+-        case 0x040002BCu: g_sqrt_val[1] = merge(g_sqrt_val[1]); start_sqrt(); break;
++        case DIVCNT:
++            if (bits & kDivisionMode) {
++                g_divcnt = (g_divcnt & ~kDivisionMode) | (merge(g_divcnt) & kDivisionMode);
++                start_div();
++            }
++            break;
++        case DIV_NUMER_L: g_div_numer[0] = merge(g_div_numer[0]); start_div(); break;
++        case DIV_NUMER_H: g_div_numer[1] = merge(g_div_numer[1]); start_div(); break;
++        case DIV_DENOM_L: g_div_denom[0] = merge(g_div_denom[0]); start_div(); break;
++        case DIV_DENOM_H: g_div_denom[1] = merge(g_div_denom[1]); start_div(); break;
++        case SQRTCNT:
++            if (bits & kSquareRootMode) {
++                g_sqrtcnt = (g_sqrtcnt & ~kSquareRootMode) | (merge(g_sqrtcnt) & kSquareRootMode);
++                start_sqrt();
++            }
++            break;
++        case SQRT_PARAM_L: g_sqrt_val[0] = merge(g_sqrt_val[0]); start_sqrt(); break;
++        case SQRT_PARAM_H: g_sqrt_val[1] = merge(g_sqrt_val[1]); start_sqrt(); break;
+         default: break; // result registers are read-only
+     }
+ }
+--- a/runner/src/bus.cpp
++++ b/runner/src/bus.cpp
+@@ -140,8 +140,11 @@
+ // Backing stores. Sized to the architectural maxima; mirroring is applied
+ // at access time.
+ std::vector<uint8_t> g_main_ram;     // 4 MB shared, mirrored every 4 MB
+-std::vector<uint8_t> g_itcm;         // 32 KB max (ARM9)
+-std::vector<uint8_t> g_dtcm;         // 16 KB max (ARM9)
++constexpr size_t kHostCacheLine = 64;
++constexpr size_t kItcmBytes = 32 * 1024;
++constexpr size_t kDtcmBytes = 16 * 1024;
++alignas(kHostCacheLine) std::array<uint8_t, kItcmBytes> g_itcm{};
++alignas(kHostCacheLine) std::array<uint8_t, kDtcmBytes> g_dtcm{};
+ std::vector<uint8_t> g_shared_wram;  // 32 KB shared WRAM
+ std::vector<uint8_t> g_arm7_wram;    // 64 KB ARM7-only WRAM
+ std::vector<uint8_t> g_arm9_bios;    // 4 KB
+@@ -167,7 +170,7 @@
+ std::vector<uint32_t>* generation_for_ptr(const uint8_t* ptr,
+                                           uint32_t* offset) {
+     const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+-    auto match = [&](const std::vector<uint8_t>& bytes,
++    auto match = [&](const auto& bytes,
+                      std::vector<uint32_t>& generations) -> bool {
+         const uintptr_t base = reinterpret_cast<uintptr_t>(bytes.data());
+         if (p < base || p >= base + bytes.size()) return false;
+@@ -215,7 +218,7 @@
+
+ std::vector<uint8_t>* written_for_ptr(const uint8_t* ptr, uint32_t* offset) {
+     const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+-    auto match = [&](const std::vector<uint8_t>& bytes,
++    auto match = [&](const auto& bytes,
+                      std::vector<uint8_t>& written) -> bool {
+         const uintptr_t base = reinterpret_cast<uintptr_t>(bytes.data());
+         if (p < base || p >= base + bytes.size()) return false;
+@@ -460,8 +463,8 @@
+     g_last_data_addr[0] = g_last_data_addr[1] = 0xFFFFFFFFu;
+     reset_arm9_code_timing();
+     g_main_ram.assign(4u * 1024 * 1024, 0);
+-    g_itcm.assign(32u * 1024, 0);
+-    g_dtcm.assign(16u * 1024, 0);
++    g_itcm.fill(0);
++    g_dtcm.fill(0);
+     g_shared_wram.assign(32u * 1024, 0);
+     g_arm7_wram.assign(64u * 1024, 0);
+     g_arm9_bios.assign(4u * 1024, 0);
+@@ -581,9 +584,9 @@
+     // NON-mirrored window — only the first 16 KiB of its virtual span is
+     // backed, the rest falls through (to the slow path here).
+     g_busf_itcm = {g_itcm.data(), g_itcm_written.data(),
+-                   g_itcm_generation.data(), 0x00007FFFu};
++                   g_itcm_generation.data(), kItcmBytes - 1};
+     g_busf_dtcm = {g_dtcm.data(), g_dtcm_written.data(),
+-                   g_dtcm_generation.data(), 0x00003FFFu};
++                   g_dtcm_generation.data(), kDtcmBytes - 1};
+     g_busf_itcm_limit =
+         (g_cp15.itcm_enable && g_cp15.itcm_size)
+             ? std::min<uint32_t>(g_cp15.itcm_size, 0x02000000u)
+@@ -655,8 +658,8 @@
+ bool bus_savestate_export(NdsBusMemorySnapshot* out) {
+     if (!out) return false;
+     out->main_ram = g_main_ram;
+-    out->itcm = g_itcm;
+-    out->dtcm = g_dtcm;
++    out->itcm.assign(g_itcm.begin(), g_itcm.end());
++    out->dtcm.assign(g_dtcm.begin(), g_dtcm.end());
+     out->shared_wram = g_shared_wram;
+     out->arm7_wram = g_arm7_wram;
+     out->arm9_bios = g_arm9_bios;
+@@ -680,8 +683,8 @@
+         return false;
+     };
+     if (in.main_ram.size() != 4u * 1024u * 1024u ||
+-        in.itcm.size() != 32u * 1024u ||
+-        in.dtcm.size() != 16u * 1024u ||
++        in.itcm.size() != kItcmBytes ||
++        in.dtcm.size() != kDtcmBytes ||
+         in.shared_wram.size() != 32u * 1024u ||
+         in.arm7_wram.size() != 64u * 1024u ||
+         in.arm9_bios.size() != 4u * 1024u ||
+@@ -703,8 +706,8 @@
+         return fail("savestate memory generation size mismatch");
+
+     g_main_ram = in.main_ram;
+-    g_itcm = in.itcm;
+-    g_dtcm = in.dtcm;
++    std::copy(in.itcm.begin(), in.itcm.end(), g_itcm.begin());
++    std::copy(in.dtcm.begin(), in.dtcm.end(), g_dtcm.begin());
+     g_shared_wram = in.shared_wram;
+     g_arm7_wram = in.arm7_wram;
+     g_arm9_bios = in.arm9_bios;
+--- a/runner/src/vram.cpp
++++ b/runner/src/vram.cpp
+@@ -394,10 +394,13 @@
+     if (next == g_cnt[bank]) return;
+     // A remap rebuilds the flattened renderer views a worker dereferences.
+     nds_gpu2d_memory_fence(NDS_GPU2D_FENCE_VRAMCNT);
++    // Only a change to a GX-visible slot invalidates its flattened view.
++    const auto old_texture = g_texture;
++    const auto old_palette = g_texpal;
+     apply_map(bank, g_cnt[bank], false);
+     g_cnt[bank] = next;
+     apply_map(bank, next, true);
+-    ++g_texture_generation;
++    if (g_texture != old_texture || g_texpal != old_palette) ++g_texture_generation;
+     refresh_renderer_views();
+ }
+ uint8_t nds_vramcnt(unsigned bank) { return bank < 9 ? g_cnt[bank] : 0; }
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -181,15 +181,20 @@
+ // Stage tile uploads use a 64-cell square cut out of 8x8 metatiles.
+ // Keep the authored columns past that upload window for the wide renderer.
+ struct SonicStageTerrain {
+-    static constexpr int before = 8;
+-    static constexpr int size = before + 72;
++    static constexpr int tile_pixels = 8;
++    static constexpr int dma_tiles = 64;
++    // The 512-pixel world cap includes up to 128 extra pixels on either side.
++    static constexpr int before_x = (512 - 256) / (2 * tile_pixels);
++    static constexpr int before_y = 8;
++    static constexpr int columns = dma_tiles + 2 * before_x;
++    static constexpr int rows = dma_tiles + 2 * before_y;
+     struct Layer {
+-        std::array<uint16_t, size * size> entries{};
++        std::array<uint16_t, columns * rows> entries{};
+         bool matches_vram = false;
+         uint16_t tile(int x, int y) const {
+-            x += before;
+-            y += before;
+-            return x >= 0 && x < size && y >= 0 && y < size ? entries[y * size + x] : 0u;
++            x += before_x;
++            y += before_y;
++            return x >= 0 && x < columns && y >= 0 && y < rows ? entries[y * columns + x] : 0u;
+         }
+     };
+     std::array<Layer, 2> layers;
+@@ -208,10 +213,14 @@
+     NdsSonicPanorama mode = NdsSonicPanorama::None;
+     unsigned lcd_mask = 0;
+     uint16_t width = 256;
++    uint16_t hud_inset = 16;
+ };
+ SonicPanorama g_sonic_panorama, g_sonic_published_panorama[2];
+ const SonicWorldMap* g_sonic_world_map = nullptr;
+ AdaptiveFrame g_sonic_panorama_pixels[2][2];
++// Count completed LCDC bitmap rows on the scheduler thread. Mixed-mode
++// frames keep their scanline composition.
++std::array<std::array<unsigned, 2>, 2> g_bitmap_rows{};
+ // PC menu foreground. Each render job owns one row of the back buffer.
+ Frame g_menu_foreground[2];
+ std::array<bool, 192> g_menu_foreground_rows[2]{};
+@@ -1357,7 +1366,7 @@
+                    NdsSonicPanorama panorama = NdsSonicPanorama::None,
+                    bool options_front = false, int visible_width = 256,
+                    const SonicWorldMap* world_map = nullptr,
+-                   const SonicStageTerrain* terrain = nullptr) {
++                   const SonicStageTerrain* terrain = nullptr, int hud_inset = 16) {
+     const bool wide = width > 256;
+     const bool scene = panorama != NdsSonicPanorama::None;
+     const int overscan = (width - 256) / 2;
+@@ -1375,7 +1384,7 @@
+                                        : std::chrono::steady_clock::time_point{};
+     // A double-size OBJ starts at -15 during the moving Boost pulse.
+     const bool gameplay = panorama == NdsSonicPanorama::Gameplay || !scene;
+-    const int boost_margin = wide && gameplay ? crop + 16 : -1;
++    const int boost_margin = wide && gameplay ? crop + hud_inset : -1;
+     if ((panorama == NdsSonicPanorama::Options && !options_front) ||
+         (panorama == NdsSonicPanorama::CharacterArt && y >= 149)) {
+         std::fill_n(obj, width, Pixel{});
+@@ -2048,14 +2057,14 @@
+             static_cast<uint32_t>(cols * rows) * 2u > ram_end - layout - 4u) continue;
+
+         layer.entries.fill(0);
+-        const int left = first_x - out.before, top = first_y - out.before;
+-        const int right = left + out.size, bottom = top + out.size;
++        const int left = first_x - out.before_x, top = first_y - out.before_y;
++        const int right = left + out.columns, bottom = top + out.rows;
+         std::array<uint16_t, 64> block{};
+         for (int by = std::max(0, top >> 3); by < std::min(rows, (bottom + 7) >> 3); ++by) {
+             for (int bx = std::max(0, left >> 3); bx < std::min(cols, (right + 7) >> 3); ++bx) {
+                 const int x = bx * 8 - left, y = by * 8 - top;
+-                const int start_x = std::max(0, -x), end_x = std::min(8, out.size - x);
+-                const int start_y = std::max(0, -y), end_y = std::min(8, out.size - y);
++                const int start_x = std::max(0, -x), end_x = std::min(8, out.columns - x);
++                const int start_y = std::max(0, -y), end_y = std::min(8, out.rows - y);
+                 if (start_x >= end_x || start_y >= end_y) continue;
+                 uint16_t id = 0;
+                 if (!copy(layout + 4u + static_cast<uint32_t>(by * cols + bx) * 2u, id)) continue;
+@@ -2064,7 +2073,7 @@
+                 if (!copy(tile_block, block)) continue;
+                 for (int r = start_y; r < end_y; ++r)
+                     std::copy_n(block.data() + r * 8 + start_x, end_x - start_x,
+-                                layer.entries.data() + (y + r) * out.size + x + start_x);
++                                layer.entries.data() + (y + r) * out.columns + x + start_x);
+             }
+         }
+         // Check the loaded window before using its extension. Cutscenes and
+@@ -2090,6 +2099,7 @@
+     job.world_map = nullptr;
+     if (y == 0) {
+         g_sonic_published_panorama[job.buffer] = job.panorama;
++        g_bitmap_rows[job.buffer] = {};
+         const int raster_width = nds_gpu3d_output_width();
+         auto& native = g_pc_layers[job.buffer];
+         native.left = (raster_width - 256) / 2;
+@@ -2111,6 +2121,9 @@
+         job.oam[e] = nds_vram_renderer_oam(e);
+         job.vram[e] = nds_vram_renderer_view(e);
+     }
++    if (job.panorama.mode == NdsSonicPanorama::Fixed &&
++        ((job.unit[0].dispcnt >> 16) & 3u) == 2u)
++        ++g_bitmap_rows[job.buffer][job.screen[0]];
+     if (g_sonic_world_map && job.vram[0] && (job.unit[0].bgcnt[3] & 0xfffcu) == 0xa010u) {
+         auto& map = g_sonic_world_maps[job.buffer];
+         if (y == 0) {
+@@ -2161,7 +2174,9 @@
+                  (job.unit[0].dispcnt & 0x100u) != 0;
+
+     sonic_capture_camera_gap(job);
+-    job.sonic_wide_width = nds_gpu3d_guest_wide_projection() ? nds_gpu3d_output_width() : 0u;
++    const bool stage_scanout = job.panorama.mode == NdsSonicPanorama::Gameplay ||
++                               job.panorama.mode == NdsSonicPanorama::None;
++    job.sonic_wide_width = stage_scanout && nds_gpu3d_guest_wide_projection() ? nds_gpu3d_output_width() : 0u;
+     if (job.sonic_wide_width <= 256u) job.sonic_wide_width = 0;
+     job.terrain = nullptr;
+     if (job.sonic_wide_width && job.vram[0] &&
+@@ -2265,7 +2280,7 @@
+                   line3d, job.bg0_3d, sc.wide_comp6.data(), sc,
+                   job.pc_raster ? &g_pc_wide_layers[job.buffer] : nullptr, nullptr, 0,
+                   width, shared_backgrounds, NdsSonicPanorama::None, false, job.panorama.width,
+-                  nullptr, job.terrain);
++                  nullptr, job.terrain, job.panorama.hud_inset);
+     const uint32_t mode = u.master_bright >> 14;
+     const uint32_t intensity = std::min<uint32_t>(16, u.master_bright & 31u);
+     const int crop = job.terrain ? (width - job.panorama.width) / 2 : 0;
+@@ -2310,7 +2325,7 @@
+                   line3d, bg0, sc.wide_comp6.data(), sc,
+                   engine == 0 && job.pc_raster && frame.width > 256 ? &g_pc_wide_layers[job.buffer] : nullptr,
+                   options_front ? alpha.data() : nullptr, 0x13u,
+-                  width, false, frame.mode, options_front, frame.width, job.world_map);
++                  width, false, frame.mode, options_front, frame.width, job.world_map, nullptr, frame.hud_inset);
+     const unsigned mode = u.master_bright >> 14;
+     const unsigned intensity = std::min<unsigned>(16u, u.master_bright & 31u);
+     for (int x = 0; x < frame.width; ++x) {
+@@ -3533,8 +3548,8 @@
+
+ }  // namespace
+
+-void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t width) {
+-    g_sonic_panorama = {mode, lcd_mask, width};
++void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t width, uint16_t hud_inset) {
++    g_sonic_panorama = {mode, lcd_mask, width, hud_inset};
+     g_sonic_world_map = nullptr;
+     if (mode != NdsSonicPanorama::Gameplay) g_sonic_stage_origin = {};
+ }
+@@ -3568,7 +3583,21 @@
+     if (frame.mode != mode || !(frame.lcd_mask & (1u << lcd))) return nullptr;
+     drain_pool(NDS_GPU2D_FENCE_PRESENT);
+     *width = frame.width;
+-    return g_sonic_panorama_pixels[g_front][lcd].data();
++    auto* output = g_sonic_panorama_pixels[g_front][lcd].data();
++    if (mode == NdsSonicPanorama::Fixed && frame.width > 256 &&
++        g_bitmap_rows[g_front][lcd] == 192) {
++        // A complete LCDC bitmap has no off-screen tiles. Center-fill it
++        // with equal X/Y scale and nearest-neighbour pixel-center sampling.
++        const auto* input = g_fb[g_front][lcd].data();
++        for (int y = 0; y < 192; ++y) {
++            const int sy = ((2 * y + 1) * 256 + 192 * (frame.width - 256)) / (2 * frame.width);
++            for (int x = 0; x < frame.width; ++x) {
++                const int sx = ((2 * x + 1) * 256) / (2 * frame.width);
++                output[y * frame.width + x] = input[sy * 256 + sx];
++            }
++        }
++    }
++    return output;
+ }
+
+ const uint32_t* nds_gpu2d_sonic_wide_framebuffer(int screen, uint16_t* width) {
+--- a/runner/src/gpu2d.h
++++ b/runner/src/gpu2d.h
+@@ -86,7 +86,7 @@
+ enum class NdsSonicPanorama : uint8_t {
+     None, Fixed, Scene, Gameplay, Title, Options, MainMenu, CharacterArt, WorldMap, Panel, StageReady, Results
+ };
+-void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t visible_width);
++void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t visible_width, uint16_t hud_inset);
+ void nds_gpu2d_latch_sonic_stage_origin(int tile_x, int tile_y);
+ void nds_gpu2d_set_sonic_world_map(uint32_t work);
+ const uint32_t* nds_gpu2d_sonic_panorama(int lcd, NdsSonicPanorama mode, uint16_t* width);
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -1949,6 +1949,7 @@
+ }
+
+ // Opt-in diagnostic timestamps for successful primary-display submissions.
++constexpr uint64_t kSonic144HzIntervalNs = 1'000'000'000ull / 144u;
+ constexpr uint64_t kSonic120HzIntervalNs = 1'000'000'000ull / 120u;
+
+ enum class SonicPresentType { Native, Blended, Repeated };
+@@ -2296,7 +2297,7 @@
+         }
+     }
+     ticks.swap += SDL_GetPerformanceCounter() - swap_start;
+-    if (p.history_interval_ns == kSonic120HzIntervalNs) {
++    if (p.history_interval_ns == kSonic120HzIntervalNs || p.history_interval_ns == kSonic144HzIntervalNs) {
+         // Keep the 120 Hz clock independent of short slips in submission.
+         // Expired slots are skipped instead of being submitted in a burst.
+         const uint64_t last = SDL_GetTicksNS();
+@@ -2372,7 +2373,7 @@
+         // A late producer frame usually spends that runway instead of
+         // repeating a displayed image.
+         const auto& primary = p.history[0];
+-        const bool can_repeat = interval == kSonic120HzIntervalNs && !blends;
++        const bool can_repeat = (interval == kSonic120HzIntervalNs || interval == kSonic144HzIntervalNs) && !blends;
+         if (!can_repeat && primary.following < 0 &&
+             (primary.queued < 0 || primary.pan_lcd[primary.shown] < 0 ||
+              primary.pan_lcd[primary.queued] < 0)) return;
+@@ -2553,7 +2554,10 @@
+         SDL_GetRenderOutputSize(presentation.renderers[0], &output_width, &output_height);
+     auto layout = sonic_screen_layout(output_width, output_height,
+         top_width, bottom_width, kScreenHeight, sonic_frame_padding(), focus,
+-        fit && !stack_screens, view.horizontal_screens);
++        fit && !stack_screens, (view.horizontal_screens && (g_sonic_pc.screen_mode || !g_sonic_pc.lcd_layout)) ||
++        (!g_sonic_pc.screen_mode && g_sonic_pc.lcd_layout == 2),
++        g_sonic_pc.screen_mode ? 0 : kSonicLcdGaps[g_sonic_pc.lcd_gap],
++        !g_sonic_pc.screen_mode && g_sonic_pc.lcd_layout == 1);
+     const bool single_canvas = !presentation.separate && g_sonic_pc.screen_mode;
+     const int pad = single_canvas && fit ? 0 : sonic_frame_padding();
+     if (single_canvas) {
+@@ -3322,6 +3326,9 @@
+     int interpolation_min_refresh_hz = 119; // accepts nominal 119.88 Hz modes
+     if (const uint64_t override_hz = environment_u64("NDS_FRAME_INTERPOLATION_MIN_REFRESH"))
+         interpolation_min_refresh_hz = static_cast<int>(std::min<uint64_t>(override_hz, 1000));
++    const auto required_refresh = [&]() {
++        return g_sonic_pc.frame_rate == 3 ? std::max(143, interpolation_min_refresh_hz) : interpolation_min_refresh_hz;
++    };
+     const bool legacy_interpolation = options.frame_interpolation == NdsFrameInterpolation::Blend;
+     bool interpolation_active = false;
+     int interpolation_refresh_hz = 0;
+@@ -3482,7 +3489,7 @@
+     };
+     runtime_menu_state.supports_high_refresh = [&]() {
+         return !presentation.gl_top &&
+-            window_refresh_hz(presentation.windows[0]) >= interpolation_min_refresh_hz;
++            window_refresh_hz(presentation.windows[0]) >= required_refresh();
+     };
+     g_sonic_menu=&runtime_menu_state;
+     runtime_menu_state.items = sonic_build_menu_items();
+@@ -3533,6 +3540,8 @@
+     bool virtual_stylus_pad_held = false;
+     bool virtual_stylus_tap_held = false;
+     bool virtual_stylus_capture_owned = false;
++    float virtual_stylus_pad_velocity_x = 0.0f;
++    float virtual_stylus_pad_velocity_y = 0.0f;
+     float virtual_stylus_pad_rem_x = 0.0f;
+     float virtual_stylus_pad_rem_y = 0.0f;
+     bool virtual_stylus_pad_trigger_left_held = false;
+@@ -3672,10 +3681,15 @@
+         }
+         virtual_stylus_capture_owned = false;
+     };
++    auto stop_virtual_stylus_pad = [&]() {
++        virtual_stylus_pad_velocity_x = 0.0f;
++        virtual_stylus_pad_velocity_y = 0.0f;
++    };
+     auto clear_virtual_stylus = [&]() {
+         virtual_stylus_pointer_held = false;
+         virtual_stylus_pad_held = false;
+         virtual_stylus_tap_held = false;
++        stop_virtual_stylus_pad();
+         virtual_stylus_pad_rem_x = 0.0f;
+         virtual_stylus_pad_rem_y = 0.0f;
+         nds_set_touch(0, 0, false);
+@@ -3711,6 +3725,7 @@
+     auto set_virtual_stylus_pad_hold = [&](bool down) {
+         if (!virtual_stylus_available) return false;
+         virtual_stylus_pad_held = down;
++        if (!down) stop_virtual_stylus_pad();
+         if (!down && !virtual_stylus_pointer_held) {
+             virtual_stylus_tap_held = false;
+             nds_set_touch(0, 0, false);
+@@ -4817,14 +4832,21 @@
+                 constexpr float kVirtualStylusDeadzone = 0.25f;
+                 if (virtual_stylus_active() && mag > kVirtualStylusDeadzone) {
+                     const float curved =
+-                        (mag - kVirtualStylusDeadzone) /
++                        (std::min(mag, 1.0f) - kVirtualStylusDeadzone) /
+                         (1.0f - kVirtualStylusDeadzone);
+                     const float rate = curved * curved * 5.0f *
+                         (options.virtual_stylus.pad_sensitivity / 100.0f) /
+                         mag;
+-                    virtual_stylus_pad_rem_x += rx * rate;
+-                    virtual_stylus_pad_rem_y += ry * rate *
+-                        (256.0f / 192.0f);
++                    // Smooth changes in heading at the per-guest-frame input
++                    // rate. Stop immediately when the stick returns to center.
++                    constexpr float smoothing = 0.5f;
++                    virtual_stylus_pad_velocity_x += smoothing *
++                        (rx * rate - virtual_stylus_pad_velocity_x);
++                    virtual_stylus_pad_velocity_y += smoothing *
++                        (ry * rate * kScreenWidth / kScreenHeight -
++                         virtual_stylus_pad_velocity_y);
++                    virtual_stylus_pad_rem_x += virtual_stylus_pad_velocity_x;
++                    virtual_stylus_pad_rem_y += virtual_stylus_pad_velocity_y;
+                     const int32_t pad_x =
+                         static_cast<int32_t>(virtual_stylus_pad_rem_x);
+                     const int32_t pad_y =
+@@ -4837,6 +4859,8 @@
+                     mph_virtual_y = std::clamp(
+                         mph_virtual_y + static_cast<float>(pad_y),
+                         0.0f, 191.0f);
++                } else {
++                    stop_virtual_stylus_pad();
+                 }
+             }
+
+@@ -5025,7 +5049,7 @@
+         const bool wide_canvas = !presentation.separate && !presentation.gl_top &&
+                                  title_wide_width > kScreenWidth;
+         const int frame_rate = g_sonic_pc.frame_rate;
+-        const bool wants_blending = frame_rate == 2 || (frame_rate == 1 && legacy_interpolation);
++        const bool wants_blending = frame_rate >= 2 || (frame_rate == 1 && legacy_interpolation);
+         if (sonic_menu_paused || turbo_active || frame_rate == 0)
+             sonic_reset_history(presentation);
+         if (!sonic_menu_paused) {
+@@ -5128,7 +5152,7 @@
+             next_refresh_probe_ns = 0;
+         }
+         interpolation_active = wants_blending && !presentation.gl_top &&
+-                               interpolation_refresh_hz >= interpolation_min_refresh_hz;
++                               interpolation_refresh_hz >= required_refresh();
+         // The audio queue paces the default mode. In blended mode, use
+         // presentation deadlines so the intermediate frame is visible for
+         // roughly half a frame, then maintain audio backpressure separately.
+@@ -5154,7 +5178,7 @@
+             else if (view.character_art) {
+                 panorama = Panorama::CharacterArt;
+                 panorama_lcds = 1u;
+-            } else if (view.title_prompt)
++            } else if (view.title_backdrop)
+                 panorama = Panorama::Title;
+             else if (scene == SonicScene::MainMenu) {
+                 panorama = Panorama::MainMenu;
+@@ -5178,7 +5202,7 @@
+             else
+                 panorama = Panorama::Fixed;
+         }
+-        nds_gpu2d_set_sonic_panorama(panorama, panorama_lcds, visible_width);
++        nds_gpu2d_set_sonic_panorama(panorama, panorama_lcds, visible_width, kSonicHudInsets[g_sonic_pc.hud_inset]);
+         if (panorama == Panorama::WorldMap) nds_gpu2d_set_sonic_world_map(scene_work);
+         if (!presentation.separate && !presentation.gl_top && g_sonic_pc.screen_mode &&
+             (view.focus < 0 || view.player || view.boss_panel || view.special_stage_play) &&
+@@ -5212,13 +5236,13 @@
+         }
+         sonic_present_trace_gameplay = view.player && !sonic_menu_paused;
+ #if defined(NDS_HAVE_SDL3)
+-        const bool display_at_120 = frame_rate == 2 && interpolation_active &&
++        const bool high_refresh_display = frame_rate >= 2 && interpolation_active &&
+             !sonic_menu_paused && !turbo_active;
+         const bool buffered_presentation = frame_rate != 0 &&
+-            (view.player || display_at_120) && !sonic_menu_paused && !turbo_active &&
++            (view.player || high_refresh_display) && !sonic_menu_paused && !turbo_active &&
+             !presentation.gl_top && !(frame_rate == 1 && legacy_interpolation);
+ #else
+-        const bool display_at_120 = false;
++        const bool high_refresh_display = false;
+         const bool buffered_presentation = false;
+ #endif
+         const bool wall_paced = !sonic_menu_paused && !turbo_active &&
+@@ -5296,7 +5320,7 @@
+             SDL_GetPerformanceCounter() - adaptive_start;
+         observe_top_black_bands(native_top, shown_frames);
+         const bool blend_secondary = presentation.separate &&
+-            secondary_refresh_hz >= interpolation_min_refresh_hz;
++            secondary_refresh_hz >= required_refresh();
+         unsigned blend_lcds = view.visible_lcds();
+         if (interpolation_active && presentation.separate && !blend_secondary) {
+             // A slower secondary display gets every real frame. Submitting
+@@ -5322,7 +5346,7 @@
+         // fast motion and combine different LCD/scene transitions.
+         const bool blend_display = interpolation_active && title_wide_width == kScreenWidth;
+         const uint64_t history_interval_ns = !buffered_presentation ? 0 :
+-            display_at_120 ? kSonic120HzIntervalNs : frame_duration_ns;
++            high_refresh_display ? 1'000'000'000ull / kSonicDisplayRates[frame_rate] : frame_duration_ns;
+         if (!buffered_presentation || (presentation.history_due_ns &&
+             presentation.history_interval_ns != history_interval_ns))
+             sonic_reset_history(presentation);
+@@ -5391,7 +5415,7 @@
+             fps_frames += presentation_ticks.native_presents + presentation_ticks.blended_presents +
+                           presentation_ticks.repeated_presents;
+         }
+-        if (display_at_120) {
++        if (high_refresh_display) {
+             // Hold the DS frame budget even when audio has no backpressure.
+             // Service display slots while waiting for the next DS frame.
+             display_pump.wait_until(real_deadline_ns);
+@@ -5701,10 +5725,10 @@
+         std::fprintf(stderr,
+             "[sdl] frame interpolation: mode=%s active=%u refresh=%dHz "
+             "min_refresh=%dHz real_presents=%llu synthetic_presents=%llu\n",
+-            (g_sonic_pc.frame_rate == 2 || (g_sonic_pc.frame_rate == 1 && legacy_interpolation))
++            (g_sonic_pc.frame_rate >= 2 || (g_sonic_pc.frame_rate == 1 && legacy_interpolation))
+                 ? "blend" : "off",
+             interpolation_active ? 1u : 0u,
+-            interpolation_refresh_hz, interpolation_min_refresh_hz,
++            interpolation_refresh_hz, required_refresh(),
+             static_cast<unsigned long long>(real_presents),
+             static_cast<unsigned long long>(synthetic_presents));
+         nds_profile_report(stderr);
+@@ -6013,7 +6037,7 @@
+         ",\"game_language\":"+std::to_string(g_sonic_pc.game_language)+
+         ",\"border\":"+std::to_string(g_sonic_pc.border)+
+         ",\"aspect_mode\":"+std::to_string(g_sonic_pc.aspect_mode)+
+-        ",\"frame_rate\":"+std::to_string(30 << g_sonic_pc.frame_rate)+
++        ",\"frame_rate\":"+std::to_string(kSonicDisplayRates[g_sonic_pc.frame_rate])+
+         ",\"refresh_hz\":"+std::to_string(g_sonic_window ? window_refresh_hz(g_sonic_window) : 0)+
+         ",\"logical_width\":"+std::to_string(g_sonic_screen_layout.width)+
+         ",\"logical_height\":"+std::to_string(g_sonic_screen_layout.height)+
+--- a/runner/vendor/melonds/GPU3D_Texcache.cpp
++++ b/runner/vendor/melonds/GPU3D_Texcache.cpp
+@@ -53,15 +53,14 @@
+
+ inline u32 ConvertRGB5ToRGB8(u16 val)
+ {
+-    return (((u32)val & 0x1F) << 3)
+-        | (((u32)val & 0x3E0) << 6)
+-        | (((u32)val & 0x7C00) << 9);
++    const u32 rgb = ((val & 31u) << 3) | (((val >> 5) & 31u) << 11)
++                  | (((val >> 10) & 31u) << 19);
++    return rgb | ((rgb >> 5) & 0x070707u);
+ }
+ inline u32 ConvertRGB5ToBGR8(u16 val)
+ {
+-    return (((u32)val & 0x1F) << 9)
+-        | (((u32)val & 0x3E0) << 6)
+-        | (((u32)val & 0x7C00) << 3);
++    const u32 rgb = ConvertRGB5ToRGB8(val);
++    return ((rgb & 0xffu) << 16) | (rgb & 0xff00u) | (rgb >> 16);
+ }
+ inline u32 ConvertRGB5ToRGB6(u16 val)
+ {
+--- a/runner/vendor/melonds/GPU3D_Texcache.h
++++ b/runner/vendor/melonds/GPU3D_Texcache.h
+@@ -54,4 +54,5 @@
+     u64 MaskedHash(u8* vram, u32 vramSize, u32 addr, u32 size)
+     {
++        addr %= vramSize;
+         u64 hash = 0;
+
+@@ -79,4 +80,7 @@
+     bool CheckInvalid(u32 start, u32 size, u64 oldHash, u64* dirty, u8* vram, u32 vramSize)
+     {
++        if (!size) return false;
++        start %= vramSize;
++        const u32 dirtyWords = vramSize / (VRAMDirtyGranularity * 64u);
+         u32 startBit = start / VRAMDirtyGranularity;
+         u32 bitsCount = ((start + size + VRAMDirtyGranularity - 1) / VRAMDirtyGranularity) - startBit;
+@@ -86,8 +90,7 @@
+         for (u32 j = startEntry; j < startEntry + entriesCount; j++)
+         {
+-            if (GetRangedBitMask(j, startBit, bitsCount) & dirty[j & ((vramSize / VRAMDirtyGranularity)-1)])
+-            {
+-                if (MaskedHash(vram, vramSize, start, size) != oldHash)
+-                    return true;
++            if (GetRangedBitMask(j, startBit, bitsCount) & dirty[j % dirtyWords])
++            {
++                return MaskedHash(vram, vramSize, start, size) != oldHash;
+             }
+         }
+@@ -203,6 +206,8 @@
+             entry.TextureRAMStart[1] = slot1addr;
+             entry.TextureRAMSize[1] = width*height/16*2;
+-            entry.TexPalStart = palBase*16;
+-            entry.TexPalSize = 0x10000;
++            entry.TexPalStart = (palBase * 16) % sizeof(gpu.VRAMFlat_TexPal);
++            // The highest 14-bit block offset can select a four-color
++            // palette that crosses the 64 KiB offset window by four bytes.
++            entry.TexPalSize = (0x3fffu * 4) + (4 * sizeof(u16));
+
+             ConvertCompressedTexture<outputFmt_RGB6A5>(width, height, DecodingBuffer, addr, slot1addr, entry.TexPalStart, gpu);
+--- a/runner/tests/gpu2d_window_test.cpp
++++ b/runner/tests/gpu2d_window_test.cpp
+@@ -758,6 +758,40 @@
+     return true;
+ }
+
++bool test_sonic_wide_terrain_margin() {
++    SonicStageTerrain::Layer layer{};
++    constexpr int extra = SonicStageTerrain::before_x;
++    layer.entries.front() = 12;
++    layer.entries.back() = 34;
++    return layer.tile(-extra, -SonicStageTerrain::before_y) == 12 &&
++           layer.tile(SonicStageTerrain::dma_tiles + extra - 1,
++                      SonicStageTerrain::rows - SonicStageTerrain::before_y - 1) == 34 &&
++           layer.tile(-extra - 1, 0) == 0;
++}
++
++bool test_sonic_lcdc_bitmap_center_fill() {
++    constexpr int width = 342;
++    constexpr int height = 192;
++    static_assert(width < kMaxAdaptiveWidth);
++    nds_gpu2d_reset();
++    g_sonic_published_panorama[g_front] = {NdsSonicPanorama::Fixed, 1u, width};
++    g_bitmap_rows[g_front][0] = height;
++    auto& native = g_fb[g_front][0];
++    for (int y = 0; y < height; ++y)
++        for (int x = 0; x < 256; ++x)
++            native[y * 256 + x] = (y << 8) | x;
++    uint16_t actual_width = 0;
++    const auto* filled = nds_gpu2d_sonic_panorama(0, NdsSonicPanorama::Fixed, &actual_width);
++    if (!filled || actual_width != width) return false;
++    // Equal changes in source X/Y on equal output intervals.
++    const auto origin = filled[width * 32 + 32];
++    const unsigned delta_x = (filled[width * 32 + 152] - origin) & 255u;
++    const unsigned delta_y = (filled[width * 152 + 32] - origin) >> 8;
++    return delta_x == delta_y && delta_x != 0 &&
++           (filled[0] & 255u) == 0 && (filled[width - 1] & 255u) == 255u &&
++           (filled[0] >> 8) > 0 && (filled[(height - 1) * width] >> 8) < height - 1;
++}
++
+ // Minimal device implementations required by the production renderer object.
+ bool bus_debug_copy(int, uint32_t, uint8_t*, uint32_t) { return false; }
+ uint16_t nds_powercontrol9() { return 0x8002u; }
+@@ -802,5 +836,7 @@
+     if (!test_adaptive_window_x()) return 12;
+     if (!test_adaptive_low_polygon_perspective_stays_wide()) return 13;
+     if (!test_adaptive_windowed_scene_composites_wide()) return 14;
++    if (!test_sonic_wide_terrain_margin()) return 15;
++    if (!test_sonic_lcdc_bitmap_center_fill()) return 16;
+     return 0;
+ }

@@ -17,7 +17,7 @@ This repository contains the project source, runtime patches, and build tooling.
 2. [ndsrecomp](https://github.com/RetroPortingToolKit/ndsrecomp) uses the separately supplied [rushrecomp](https://github.com/Tekkra-Pi/rushrecomp) analysis configs to locate ARM and Thumb code. It translates that code ahead of time to C, with dispatch tables that map guest program counters to the resulting host functions. The alignment guard rejects invalid ARM entry points that would otherwise round down and loop.
 3. MinGW compiles the generated C and links the banks into the Windows runner. The runner provides the DS memory map, CPU scheduling, graphics, audio, touch input, and save devices. Guest code outside the static banks can use the runtime's instruction interpreter. The original ROM supplies game resources during play.
 4. The runner boots directly with FreeBIOS and generated firmware. A runtime patch exposes the LCD HBlank status bit used by the original game's scanline polling code.
-5. SDL3 presents the output and handles Windows input. **Single Screen** follows the active DS display in supported gameplay. **Widescreen** and **Ultrawide** keep the selected aspect through gameplay, menus, and results in Single Screen mode. The 30/60/120 FPS settings control presentation. On a display set to 120 Hz or higher, 120 FPS schedules display frames every 8.33 ms while the game runs at DS timing. Widescreen and Ultrawide reuse the latest complete frame for extra display slots. Original can blend nearby frames.
+5. SDL3 presents the output and handles Windows input. **Single Screen** follows the active DS display in supported gameplay. **Widescreen** and **Ultrawide** keep the selected aspect through gameplay, menus, and results in Single Screen mode. The 30, 60, 120, and 144 FPS settings control presentation. On a compatible display, 120 and 144 FPS schedule submissions every 8.33 and 6.94 ms respectively. Game logic runs at DS timing. Widescreen and Ultrawide use the latest completed image for extra refreshes. Original can blend adjacent images.
 
 This is a work in progress. The Windows build and startup path have been tested. Compatibility across the full campaign, special stages, and multiplayer is unverified. The shipped configuration has networking disabled.
 
@@ -38,13 +38,19 @@ The title and Tails’ Options screen use the game’s backdrop tiles across the
 Fixed artwork is cropped proportionally where necessary. The internal resolution
 setting applies to 3D rendering in all three aspect modes.
 
-## v28 settings and Linux build
+**HUD inset** sets the left margin for rings, the Boost gauge, and lives in
+wide gameplay. **LCD layout** and **LCD gap** arrange both screens in the
+same window when View is set to NDS. Single Screen follows the game across
+LCDs. In touch scenes, click the lower LCD content, or hold LT and move the
+right stick to position the cursor. Press A while holding LT to tap.
+
+## Performance governor and Linux build
 
 In **PC Settings → Gameplay → Performance Governor**, choose On or Off and restart the game. The governor defaults to On. It can cap display transfer and reduce internal 3D resolution under sustained load. In Widescreen and Ultrawide, severe overload can reduce the raster to 192p while the selected presentation rate stays active. Your selected resolution preset stays saved.
 
 The Linux x64 build passed the performance governor, LCD routing, and PC settings tests under Ubuntu WSL. Linux desktop compatibility is still being tested. A graphical session is required to play. Extract the Linux package, then run `./play.sh "/path/to/Sonic Rush (USA).nds"` from the extracted directory. For an unpackaged build, run `./SonicRush` with the same ROM argument.
 
-The Linux build tooling currently lives in the v28 workspace. It needs CMake, a C/C++ toolchain, Python 3, GNU patch, and a native SDL3 development installation. Set `SDL3_DIR` to the directory containing `SDL3Config.cmake` if CMake cannot find it.
+The separate Linux build tooling lives in the v28 workspace. The v66 runtime changes were verified on Windows. It needs CMake, a C/C++ toolchain, Python 3, GNU patch, and a native SDL3 development installation. Set `SDL3_DIR` to the directory containing `SDL3Config.cmake` if CMake cannot find it.
 
 ## Build on Windows
 
@@ -76,6 +82,43 @@ python scripts/build_windows.py `
 The first build generates substantial C sources. Use a higher job count only if the machine has memory for it. The script writes to a fresh `build` directory. Pass `--work-dir` with a new path for another build.
 
 Open `build/SonicRush/SonicRush.exe` and select the same ROM. It remembers your choice for the next launch. Hold **Shift** while launching or use `--choose-rom` to select it again. Open **Options** from the main menu to access PC Settings. Saves and preferences live under `%LOCALAPPDATA%\SonicRushRecomp`.
+
+## Runtime audit
+
+- **ARM9 and ARM7.** The scheduler owns both guest cores, DMA transfers, and
+  IPC FIFO state. It honors the next hardware event while a guest core is
+  halted. `DIVCNT` and `SQRTCNT` use native arithmetic behind their scheduled
+  completion events. The signed-division overflow case now clears
+  `DIVREM_RESULT`, and the square-root result is corrected against the exact
+  unsigned operand. ITCM and DTCM have fixed, cache-aligned host backing with
+  the existing CP15 address translation and save-state format.
+- **GX and 2D composition.** Writes through `VRAMCNT_A` through
+  `VRAMCNT_I` fence queued scanlines before changing mappings. GX cache
+  invalidation now follows changed texture and palette mappings and wraps
+  dirty-bit indices at the end of each address space. Tests cover all seven
+  `TEXIMAGE_PARAM` decoding formats. The GX rasterizer owns polygon depth
+  and shading. The 2D compositor places its output at the `BG0CNT` priority
+  and resolves it against `OAM`, the other backgrounds, and window masks.
+- **Wide presentation.** The stage projection widens horizontal clip space
+  while retaining vertical scale. Game-specific object culling follows the
+  wide stage span. The stage renderer reads authored tiles beyond the
+  native DMA window. The title backdrop persists through the exit fade,
+  and full-screen LCDC bitmaps center-fill with uniform scaling. Original
+  keeps the 256×192 viewport. [WideMelon](https://github.com/pruefsumme/widemelon)
+  and [Metroid Prime Hunters Recomp](https://github.com/mstan/MetroidPrimeHuntersRecomp/releases)
+  provide related approaches to preserving 2D proportions and DS window masks.
+- **Audio and saves.** The C++ SPU mixer models PCM8, PCM16, IMA-ADPCM,
+  pitch, looping, and channel mixing at the guest clock. SDL converts the
+  mixed stream to the host device format. Cartridge EEPROM writes go to a
+  local binary save with temporary-file replacement. Save states retain
+  device and cartridge state independently of the display refresh rate.
+
+Further validation targets include the off-screen object loading at
+high FOV, mixed 2D/3D cutscenes, and boss depth and alpha cases on both
+renderers. A continuous camera across the physical LCD gap requires
+title-specific camera and capture work. A native 44.1/48 kHz mixer would
+need sample comparisons for pitch changes, ADPCM loop boundaries, and
+Boost transitions before replacing the current sample-generation path.
 
 ## Credits and license
 

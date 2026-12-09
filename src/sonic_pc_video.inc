@@ -609,6 +609,7 @@ struct SonicFrameView {
     bool special_stage_play = false;
     bool special_stage_tap = false;
     bool native_options = false;
+    bool title_backdrop = false;
 
 
     uint8_t foreground_layers() const {
@@ -711,6 +712,7 @@ SonicFrameView sonic_frame_view(bool separate, bool menu_open, int main_lcd,
         view.opening_art = scene == SonicScene::OpeningAnimation;
         view.menu_art = view.opening_art;
         view.title_prompt = scene == SonicScene::TitleScreen;
+        view.title_backdrop = view.title_prompt || title_exit;
         return view;
     }
     static uint64_t last_boss_intro_ns = 0;
@@ -865,7 +867,10 @@ bool sonic_apply_pc_video(FrontendPresentation& p, NdsFrontendOptions& options,
     const bool different_size = !previous || previous->resolution != g_sonic_pc.resolution;
     const bool auto_orientation = previous &&
         (previous->screen_mode != g_sonic_pc.screen_mode ||
-         previous->aspect_mode != g_sonic_pc.aspect_mode);
+         previous->aspect_mode != g_sonic_pc.aspect_mode ||
+         (!p.separate && !g_sonic_pc.screen_mode && !g_sonic_pc.resolution &&
+          (previous->lcd_layout != g_sonic_pc.lcd_layout ||
+           previous->lcd_gap != g_sonic_pc.lcd_gap)));
     const int window_count = p.separate ? 2 : 1;
     for (int screen = 0; screen < window_count; ++screen) {
         SDL_Window* window = p.windows[screen];

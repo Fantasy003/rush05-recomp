@@ -52,6 +52,7 @@ def apply_patches(nds, ui):
     patches = (
         (nds, "ndsrecomp-runner.patch"),
         (nds, "sonic-display.patch"),
+        (nds, "sonic-hardware.patch"),
         (ui, "recomp-ui.patch"),
     )
     for checkout, name in patches:
