@@ -977,9 +977,14 @@ bool sonic_upload_pc_raster(FrontendPresentation& p, int screen, int lcd,
         // Reduce the synchronous GL-to-SDL transfer before stepping down
         // the 3D raster itself. Resolve with a uniform reduction to preserve aspect.
         const bool wide_readback = width > kScreenWidth && !p.pc_gl_context;
-        if ((p.pc_governor_stage >= 1 || wide_readback) && size[1] > 1080) {
-            size[0] = std::max(width, size[0] * 1080 / size[1]);
-            size[1] = 1080;
+        constexpr int high_transfer_limit = 1080;
+        constexpr int reduced_transfer_limit = 560;
+        const int transfer_limit = wide_readback && p.pc_governor_stage >= 1
+            ? (raster_height > 720 ? 720 : reduced_transfer_limit)
+            : (p.pc_governor_stage >= 1 || wide_readback) ? high_transfer_limit : raster_height;
+        if (size[1] > transfer_limit) {
+            size[0] = std::max(width, size[0] * transfer_limit / size[1]);
+            size[1] = transfer_limit;
         }
         auto*& texture = p.raster_textures[screen];
         if (p.raster_sizes[screen] != size) {

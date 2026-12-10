@@ -1,0 +1,158 @@
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -1897,15 +1897,15 @@
+     const bool widescreen = g_sonic_pc.screen_mode && g_sonic_pc.aspect_mode != 0 &&
+         !presentation.separate && !presentation.gl_top;
+     if (presentation.pc_requested_raster) {
+-        constexpr int kSonic1080pPreset = kSonic720pPreset + 1;
+-        // A slow transfer can make every scaled preset miss its deadlines.
+-        // Stay at the native raster until the governor detects headroom.
++        // Stage 1 trims the display transfer only. Stage 2 lowers the 3D
++        // workload too, including when the request was already 720p.
+         const bool native_fallback = widescreen && stage >= 2u &&
+             (severe_pressure || presentation.pc_raster_preset == 0);
+-        int cap = presentation.pc_requested_raster;
+-        if (stage >= 2u) cap = native_fallback ? 0 : kSonic720pPreset;
+-        else if (widescreen && stage == 1u) cap = kSonic1080pPreset;
+-        const int wanted = std::min(presentation.pc_requested_raster, cap);
++        const int cap = !widescreen ? kSonic720pPreset :
++            presentation.pc_requested_raster > kSonic720pPreset
++                ? kSonic720pPreset : kSonic720pPreset - 1;
++        const int wanted = stage < 2u ? presentation.pc_requested_raster :
++            native_fallback ? 0 : std::min(presentation.pc_requested_raster, cap);
+         if (wanted != presentation.pc_raster_preset) {
+             if (!sonic_apply_internal_resolution(wanted, presentation.pc_raster_preset, presentation))
+                 return false;
+@@ -1945,12 +1945,29 @@
+ void wait_for_presentation(uint64_t deadline_ns) {
+     if (!deadline_ns) return;
+     const uint64_t now_ns = SDL_GetTicksNS();
+-    if (deadline_ns > now_ns) SDL_DelayPrecise(deadline_ns - now_ns);
++    if (deadline_ns <= now_ns) return;
++    const uint64_t remaining = deadline_ns - now_ns;
++#if defined(_WIN32) && defined(NDS_HAVE_SDL3)
++    // Windows can overshoot the final short SDL wait by most of a
++    // millisecond. Sleep through the bulk of the wait and reserve at most
++    // one millisecond for the final deadline on the monotonic clock.
++    constexpr uint64_t timer_guard_ns = SDL_NS_PER_MS;
++    if (remaining > timer_guard_ns)
++        SDL_DelayPrecise(remaining - timer_guard_ns);
++    while (SDL_GetTicksNS() < deadline_ns) SDL_CPUPauseInstruction();
++#else
++    SDL_DelayPrecise(remaining);
++#endif
+ }
+
+ // Opt-in diagnostic timestamps for successful primary-display submissions.
+ constexpr uint64_t kSonic144HzIntervalNs = 1'000'000'000ull / 144u;
+ constexpr uint64_t kSonic120HzIntervalNs = 1'000'000'000ull / 120u;
++// The renderer submits on the same thread as the guest. During active
++// work, reserve only enough lead to queue the cached image. When idle we
++// can prepare the image earlier and sleep through the available headroom.
++constexpr uint64_t kSonicActivePresentLeadNs = 150'000;
++constexpr uint64_t kSonicIdlePresentLeadNs = 1'000'000;
+
+ enum class SonicPresentType { Native, Blended, Repeated };
+ struct SonicPresentSample {
+@@ -2320,7 +2337,7 @@
+     explicit SonicDisplayWaitPump(FrontendPresentation& presentation) : presentation(presentation) {
+ #if defined(NDS_HAVE_COMPUTE_RENDERER)
+         if (presentation.history_due_ns)
+-            nds_compute_host_set_wait_pump(pump, this);
++            nds_compute_host_set_wait_pump(pump_while_working, this);
+ #endif
+     }
+     ~SonicDisplayWaitPump() {
+@@ -2328,14 +2345,18 @@
+         nds_compute_host_set_wait_pump(nullptr, nullptr);
+ #endif
+     }
+-    static void pump(void* context) {
+-        auto& state = *static_cast<SonicDisplayWaitPump*>(context);
+-        constexpr uint64_t draw_ahead_ns = 750000;
+-        const uint64_t cutoff = SDL_GetTicksNS() + draw_ahead_ns;
+-        if (!state.presentation.history_due_ns || cutoff < state.presentation.history_due_ns) return;
++    static void pump_while_working(void* context) {
++        static_cast<SonicDisplayWaitPump*>(context)->service(kSonicActivePresentLeadNs);
++    }
++    static void pump_while_idle(void* context) {
++        static_cast<SonicDisplayWaitPump*>(context)->service(kSonicIdlePresentLeadNs);
++    }
++    void service(uint64_t lead_ns) {
++        const uint64_t cutoff = SDL_GetTicksNS() + lead_ns;
++        if (!presentation.history_due_ns || cutoff < presentation.history_due_ns) return;
+         const uint64_t start = SDL_GetPerformanceCounter();
+-        if (sonic_service_history(state.presentation, cutoff, true, state.ticks))
+-            state.elapsed += SDL_GetPerformanceCounter() - start;
++        if (sonic_service_history(presentation, cutoff, true, ticks))
++            elapsed += SDL_GetPerformanceCounter() - start;
+     }
+     void wait_until(uint64_t deadline) {
+         while (sonic_service_history(presentation, deadline, true, ticks)) {}
+@@ -2625,7 +2646,7 @@
+     if (use_history) {
+         // A readback can occupy the main thread. Give a nearby display slot
+         // its completed image before starting the next upload.
+-        sonic_service_history(presentation, SDL_GetTicksNS() + 750000ull, true, ticks);
++        sonic_service_history(presentation, SDL_GetTicksNS() + kSonicActivePresentLeadNs, true, ticks);
+     }
+     const bool smooth_edges = g_sonic_pc.filter == 2 && !menu_open;
+     uint64_t start = SDL_GetPerformanceCounter();
+@@ -5079,7 +5100,7 @@
+                  scheduler_cpu_terminal_halted(1))) {
+             scheduler_run_round();
+             if (presentation.history_due_ns && (++history_poll & 7u) == 0)
+-                SonicDisplayWaitPump::pump(&display_pump);
++                SonicDisplayWaitPump::pump_while_working(&display_pump);
+         }
+         const uint64_t emu_display_ticks = display_pump.elapsed;
+         phase_present_ticks += emu_display_ticks;
+@@ -5462,7 +5483,7 @@
+                 (buffer_4k_audio ? kAudioFrequency / 30 : 0u);
+             queued = drain_audio(
+                 audio, audio_queue, audio_started, queue_limit, audio_queue_error,
+-                presentation.history_due_ns ? SonicDisplayWaitPump::pump : nullptr,
++                presentation.history_due_ns ? SonicDisplayWaitPump::pump_while_idle : nullptr,
+                 &display_pump);
+         }
+         const uint64_t audio_display_ticks = display_pump.elapsed - pre_drain_display_ticks;
+@@ -5612,14 +5633,14 @@
+                 ? "Sonic Rush - Primary Display - " + fps_text + governor_text
+                 : "Sonic Rush - " + fps_text +
+                       governor_text;
+-            SDL_SetWindowTitle(presentation.windows[0],
+-                               top_title.c_str());
++            if (top_title != SDL_GetWindowTitle(presentation.windows[0]))
++                SDL_SetWindowTitle(presentation.windows[0], top_title.c_str());
+             if (presentation.separate) {
+                 const std::string bottom_title =
+                     "Sonic Rush - Secondary Display - " + fps_text +
+                     governor_text;
+-                SDL_SetWindowTitle(presentation.windows[1],
+-                                   bottom_title.c_str());
++                if (bottom_title != SDL_GetWindowTitle(presentation.windows[1]))
++                    SDL_SetWindowTitle(presentation.windows[1], bottom_title.c_str());
+             }
+             fps_frames = 0;
+             fps_start = counter;
+--- a/runner/src/melonds_compute/ComputeHost.cpp
++++ b/runner/src/melonds_compute/ComputeHost.cpp
+@@ -1087,11 +1087,14 @@
+     } else {
+         using Clock = std::chrono::steady_clock;
+         const auto deadline = Clock::now() + std::chrono::seconds(5);
+-        do {
+-            status = glClientWaitSync(fence, 0, 250000ull);
+-            if (status != GL_TIMEOUT_EXPIRED) break;
++        status = glClientWaitSync(fence, 0, 0);
++        // A ready fence returns immediately. While the GPU is still working,
++        // service any imminent display slot before the driver can sleep.
++        constexpr GLuint64 kFencePollNs = 125'000;
++        while (status == GL_TIMEOUT_EXPIRED && Clock::now() < deadline) {
+             g_wait_pump(g_wait_context);
+-        } while (Clock::now() < deadline);
++            status = glClientWaitSync(fence, 0, kFencePollNs);
++        }
+     }
+     return status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED;
+ }

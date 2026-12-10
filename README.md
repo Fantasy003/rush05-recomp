@@ -46,7 +46,7 @@ right stick to position the cursor. Press A while holding LT to tap.
 
 ## Performance governor and Linux build
 
-In **PC Settings → Gameplay → Performance Governor**, choose On or Off and restart the game. The governor defaults to On. It can cap display transfer and reduce internal 3D resolution under sustained load. In Widescreen and Ultrawide, severe overload can reduce the raster to 192p while the selected presentation rate stays active. Your selected resolution preset stays saved.
+In **PC Settings → Gameplay → Performance Governor**, choose On or Off and restart the game. The governor defaults to On. It first reduces the display transfer under sustained load, then lowers the internal 3D workload if pressure continues. For Widescreen and Ultrawide at 720p, the transfer shrinks to 560p before the 3D raster changes. Severe overload can reduce the raster to 192p. The selected presentation rate and saved resolution preset are independent of these changes.
 
 The Linux x64 build passed the performance governor, LCD routing, and PC settings tests under Ubuntu WSL. Linux desktop compatibility is still being tested. A graphical session is required to play. Extract the Linux package, then run `./play.sh "/path/to/Sonic Rush (USA).nds"` from the extracted directory. For an unpackaged build, run `./SonicRush` with the same ROM argument.
 
