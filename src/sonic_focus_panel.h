@@ -23,9 +23,9 @@ inline bool sonic_rings_panel(const uint32_t* p) {
         p[35 * 256 + 238] == 0xff001069u;
 }
 
-constexpr int kSonicStageLabelsX = 80;
+constexpr int kSonicStageLabelsX = 48;
 constexpr int kSonicStageLabelsY = 41;
-constexpr int kSonicStageLabelsWidth = 156;
+constexpr int kSonicStageLabelsWidth = 188;
 constexpr int kSonicStageLabelsHeight = 106;
 using SonicStageReadyLabels = std::array<uint32_t, kSonicStageLabelsWidth * kSonicStageLabelsHeight>;
 

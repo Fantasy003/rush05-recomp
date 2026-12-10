@@ -1,0 +1,355 @@
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -135,8 +135,6 @@
+ std::array<AdaptiveFrame, 2> g_wide_3d_frame{};
+ std::array<AdaptiveFrame, 2> g_wide_3d_attr_frame{};
+ std::array<uint16_t, 2> g_wide_3d_width{};
+-std::array<AdaptiveFrame, 2> g_sonic_wide_stage{};
+-std::array<uint16_t, 2> g_sonic_stage_width{};
+ bool g_adaptive_skybox_fill = false;
+ bool g_adaptive_center_native = false;
+ uint32_t g_adaptive_center_max_polygons = 0;
+@@ -1004,15 +1002,14 @@
+             // Its palette and tile layout distinguish it from world objects.
+             // The HUD is written before the stage sprites. Tile indices
+             // differ among stages and between the normal and pulsing meter.
+-            const bool hud_sprite = boost_margin >= 0 && n < 32 &&
+-                priority == 0 && (a2 >> 12) == 1;
++            const bool hud_palette = boost_margin >= 0 && priority == 0 && (a2 >> 12) == 1;
+             // Camera shake offsets the whole meter, including its affine
+             // pulses. Test the nominal sprite bounds before the pulse padding.
+             const int hud_x = sx + (bw - w) / 2;
+             const int hud_y = sy >= 248 ? sy - 256 : sy;
+-            const bool hud_meter = hud_sprite && w == 32 &&
++            const bool hud_meter = hud_palette && w == 32 &&
+                 std::abs(hud_x - 1) <= 8 && hud_y >= 18 && hud_y < 170;
+-            const bool hud_counter = hud_sprite && hud_x >= -12 && hud_x <= 63 &&
++            const bool hud_counter = hud_palette && n < 32 && hud_x >= -12 && hud_x <= 63 &&
+                 (hud_y <= 15 || (hud_y >= 162 && hud_y <= 191));
+             const bool left_hud = hud_meter || hud_counter;
+             const bool scaled = expand_affine && affine && !left_hud;
+@@ -1424,6 +1421,7 @@
+         // the DS viewport. Fixed panels and portraits keep their own origin.
+         span[i] = panorama == NdsSonicPanorama::Scene ||
+                   panorama == NdsSonicPanorama::Gameplay ||
++                  panorama == NdsSonicPanorama::Special ||
+                   (panorama == NdsSonicPanorama::Title && bg == 3) ||
+                   (panorama == NdsSonicPanorama::Options && !options_front && bg == 3) ||
+                   (panorama == NdsSonicPanorama::CharacterArt && bg == 2) ||
+@@ -1476,7 +1474,7 @@
+         if (panorama == NdsSonicPanorama::StageReady && outside)
+             matte.color = 0x003f3f3fu;
+         if (panorama == NdsSonicPanorama::Results && outside)
+-            matte.color = rgb6(y < 16 || y >= 176 ? 0x4c80u : 0x7de2u);
++            matte.color = rgb6(0x7de2u);
+         Pixel top = matte, below = matte;
+         auto push = [&](const Pixel& p) {
+             if (ahead(p, top)) { below = top; top = p; }
+@@ -2174,18 +2172,18 @@
+                  (job.unit[0].dispcnt & 0x100u) != 0;
+
+     sonic_capture_camera_gap(job);
+-    const bool stage_scanout = job.panorama.mode == NdsSonicPanorama::Gameplay ||
+-                               job.panorama.mode == NdsSonicPanorama::None;
+-    job.sonic_wide_width = stage_scanout && nds_gpu3d_guest_wide_projection() ? nds_gpu3d_output_width() : 0u;
+-    if (job.sonic_wide_width <= 256u) job.sonic_wide_width = 0;
++    const int raster_width = nds_gpu3d_output_width();
++    const bool stage_scanout = job.panorama.mode == NdsSonicPanorama::Gameplay &&
++        (job.panorama.lcd_mask & (1u << job.screen[0])) &&
++        job.panorama.width > 256 && job.panorama.width <= raster_width &&
++        nds_gpu3d_guest_wide_projection();
++    job.sonic_wide_width = stage_scanout ? raster_width : 0;
+     job.terrain = nullptr;
+-    if (job.sonic_wide_width && job.vram[0] &&
+-        job.panorama.mode == NdsSonicPanorama::Gameplay) {
++    if (job.sonic_wide_width && job.vram[0]) {
+         auto& terrain = g_sonic_stage_terrain[job.buffer];
+         if (y == 0) snapshot_sonic_stage_terrain(terrain, job.unit[0], *job.vram[0]);
+         job.terrain = &terrain;
+     }
+-    if (y == 0) g_sonic_stage_width[job.buffer] = job.sonic_wide_width;
+
+     const bool direct_3d = job.engine_active[0] && !line_forceblank(job, 0) &&
+         job.bg0_3d && ((job.unit[0].dispcnt >> 16) & 3u) == 1u;
+@@ -2266,11 +2264,13 @@
+     if (!width) return;
+     const auto& u = job.unit[0];
+     const size_t offset = static_cast<size_t>(job.y) * width;
+-    auto* dst = g_sonic_wide_stage[job.buffer].data() + offset;
++    const int visible_width = job.panorama.width;
++    const int lcd = job.screen[0];
++    auto* dst = g_sonic_panorama_pixels[job.buffer][lcd].data() + job.y * visible_width;
+     if (!job.engine_active[0] || line_forceblank(job, 0) ||
+         ((u.dispcnt >> 16) & 3u) != 1u || !job.palette[0] || !job.oam[0] || !job.vram[0]) {
+-        const auto* native = g_fb[job.buffer][job.screen[0]].data() + job.y * 256;
+-        place_native_sonic_line(dst, width, native);
++        const auto* native = g_fb[job.buffer][lcd].data() + job.y * 256;
++        place_native_sonic_line(dst, visible_width, native);
+         return;
+     }
+     const auto* line3d = job.bg0_3d ? g_wide_3d_frame[job.buffer].data() + offset : nullptr;
+@@ -2283,10 +2283,9 @@
+                   nullptr, job.terrain, job.panorama.hud_inset);
+     const uint32_t mode = u.master_bright >> 14;
+     const uint32_t intensity = std::min<uint32_t>(16, u.master_bright & 31u);
+-    const int crop = job.terrain ? (width - job.panorama.width) / 2 : 0;
+-    const int end = job.terrain ? crop + job.panorama.width : width;
+-    for (int x = crop; x < end; ++x) {
+-        auto color = sc.wide_comp6[x];
++    const int crop = (width - visible_width) / 2;
++    for (int x = 0; x < visible_width; ++x) {
++        auto color = sc.wide_comp6[x + crop];
+         if (mode == 1u) color = brighten(color, intensity, 0u);
+         if (mode == 2u) color = darken(color, intensity, 15u);
+         dst[x] = to_rgb32(color);
+@@ -2328,8 +2327,28 @@
+                   width, false, frame.mode, options_front, frame.width, job.world_map, nullptr, frame.hud_inset);
+     const unsigned mode = u.master_bright >> 14;
+     const unsigned intensity = std::min<unsigned>(16u, u.master_bright & 31u);
++    const int margin = (frame.width - 256) / 2;
++    const auto* center = sc.wide_comp6.data() + crop + margin;
++    const auto edge_color = [center](int edge, int direction, uint32_t& color) {
++        color = center[edge];
++        for (int i = 1; i < 6; ++i)
++            if (center[edge + i * direction] != color) return false;
++        return true;
++    };
++    uint32_t left_color = 0, right_color = 0;
++    bool extend_left = false, extend_right = false;
++    if (margin > 0 && ((frame.mode == NdsSonicPanorama::Special && job.y < 51) ||
++                       frame.mode == NdsSonicPanorama::Results)) {
++        extend_left = edge_color(0, 1, left_color);
++        extend_right = edge_color(255, -1, right_color);
++        // Extend only a continuous horizontal rail or a full-width wipe.
++        extend_left = extend_right = extend_left && extend_right && left_color == right_color &&
++            (frame.mode == NdsSonicPanorama::Special || center[128] == left_color);
++    }
+     for (int x = 0; x < frame.width; ++x) {
+         auto color = sc.wide_comp6[x + crop];
++        if (extend_left && x < margin) color = left_color;
++        if (extend_right && x >= margin + 256) color = right_color;
+         if (mode == 1u) color = brighten(color, intensity, 0u);
+         if (mode == 2u) color = darken(color, intensity, 15u);
+         dst[x] = options_front && !alpha[x + crop] ? 0u : to_rgb32(color);
+@@ -2728,7 +2747,6 @@
+     for (auto& frame : g_wide_3d_frame) frame.fill(0u);
+     for (auto& frame : g_wide_3d_attr_frame) frame.fill(0u);
+     g_wide_3d_width.fill(0u);
+-    g_sonic_stage_width.fill(0u);
+     g_sonic_stage_origin = {};
+     for (auto& frame : g_direct_object_frame) frame.fill(0u);
+ }
+@@ -2871,7 +2889,6 @@
+     for (auto& frame : g_wide_3d_frame) frame.fill(0u);
+     for (auto& frame : g_wide_3d_attr_frame) frame.fill(0u);
+     g_wide_3d_width.fill(0u);
+-    g_sonic_stage_width.fill(0u);
+     g_sonic_stage_origin = {};
+     for (auto& frame : g_direct_object_frame) frame.fill(0u);
+     return true;
+@@ -3598,16 +3615,6 @@
+         }
+     }
+     return output;
+-}
+-
+-const uint32_t* nds_gpu2d_sonic_wide_framebuffer(int screen, uint16_t* width) {
+-    drain_pool(NDS_GPU2D_FENCE_PRESENT);
+-    if (screen == nds_gpu2d_presented_main_screen() && g_sonic_stage_width[g_front] > 256) {
+-        *width = g_sonic_stage_width[g_front];
+-        return g_sonic_wide_stage[g_front].data();
+-    }
+-    *width = 256;
+-    return nds_gpu2d_framebuffer(screen);
+ }
+
+ const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width) {
+--- a/runner/src/gpu2d.h
++++ b/runner/src/gpu2d.h
+@@ -80,11 +80,8 @@
+ // Host-only rows between the physical LCD cameras, for the experimental
+ // single-window transition. The pointer is valid until the next frame.
+ const uint32_t* nds_gpu2d_sonic_camera_gap(int* height);
+-// Host-only adaptive presentation surface. Returns the native framebuffer
+-// with width=256 when no enhanced surface is active for this physical LCD.
+-const uint32_t* nds_gpu2d_sonic_wide_framebuffer(int screen, uint16_t* width);
+ enum class NdsSonicPanorama : uint8_t {
+-    None, Fixed, Scene, Gameplay, Title, Options, MainMenu, CharacterArt, WorldMap, Panel, StageReady, Results
++    None, Fixed, Scene, Gameplay, Title, Options, MainMenu, CharacterArt, WorldMap, Panel, StageReady, Results, Special
+ };
+ void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t visible_width, uint16_t hud_inset);
+ void nds_gpu2d_latch_sonic_stage_origin(int tile_x, int tile_y);
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -2691,6 +2691,9 @@
+                 }
+             }
+         }
++        const bool wide_special_intro = menu_art_ready && view.special_intro_art &&
++            bottom_width > kScreenWidth && layout.width == bottom_width &&
++            sonic_upload_native_texture(presentation, 0, bottom_pixels, bottom_width);
+         if (focus != 1)
+             sonic_upload_screen(presentation, 0, 0, camera_pixels ? camera_pixels : top_pixels,
+                                 top_width, smooth_edges, !menu_open && !camera_pixels);
+@@ -2808,7 +2811,9 @@
+                 auto* foreground = presentation.raster_ready[1]
+                     ? presentation.raster_textures[1] : presentation.menu_foreground;
+                 sonic_draw_special_intro(renderer, presentation.textures[1], foreground,
+-                                         bottom_rect, fit ? canvas : bottom_rect);
++                                         wide_special_intro ? native_art : bottom_rect,
++                                         fit ? canvas : bottom_rect,
++                                         wide_special_intro ? presentation.textures[0] : nullptr);
+             } else if (menu_art_ready && view.character_art) {
+                 SDL_Texture* art = presentation.textures[1];
+                 SDL_SetTextureColorMod(art, 190, 190, 190);
+@@ -2896,8 +2901,9 @@
+             }
+             if (stage_banner) {
+                 const SDL_FRect banner{0, 148, 256, 32};
+-                const SDL_FRect plate{float(screen.x), float(screen.y + screen.h - 32),
+-                                      float(screen.w), 32};
++                const auto& banner_canvas = fit && single_canvas ? canvas : screen;
++                const SDL_FRect plate{float(banner_canvas.x), float(banner_canvas.y + banner_canvas.h - 32),
++                                      float(banner_canvas.w), 32};
+                 SDL_SetRenderDrawColor(renderer, 251, 251, 251, 255);
+                 SDL_RenderFillRect(renderer, &plate);
+                 const SDL_FRect black{plate.x, plate.y + 2, plate.w, 28};
+@@ -3911,7 +3917,6 @@
+     uint32_t audio_max_queue = 0;
+     bool sonic_menu_paused=false;
+     SonicContinuousCamera continuous_camera;
+-    std::vector<uint32_t> wide_crop;
+     unsigned incomplete_wide_frames = 0;
+     uint64_t host_key_presses = 0;
+     uint64_t host_touch_presses = 0;
+@@ -5184,6 +5189,25 @@
+             runtime_menu_open(), published_lcd, ready_ns, scene, scene_work);
+         if (continuous_camera.active()) view.pan_gameplay = false;
+         nds_gpu2d_set_menu_foreground(view.foreground_layers());
++        if (!presentation.separate && !presentation.gl_top && g_sonic_pc.screen_mode &&
++            (view.focus < 0 || view.player || view.boss_panel || view.special_stage_play) &&
++            !runtime_menu_open() && !sonic_menu_paused &&
++            !(bus_debug_read8(9, 0x022c4ef0u) & 1u)) {
++            for (int lcd = 0; lcd < 2; ++lcd) {
++                const auto* pixels = nds_gpu2d_framebuffer(lcd);
++                const bool rings = view.special_stage_play && sonic_rings_panel(pixels);
++                if (rings || (view.boss_panel && sonic_boss_panel(pixels))) {
++                    view.panel_lcd = lcd;
++                    view.rings_panel = rings;
++                    view.special_stage_tap =
++                        rings && sonic_has_tap_timing_bar(nds_gpu2d_framebuffer(1 - lcd));
++                    view.player = view.player || rings;
++                    view.focus = 1 - lcd;
++                    view.pan_gameplay = false;
++                    break;
++                }
++            }
++        }
+         const bool use_panorama = !presentation.separate && !presentation.gl_top && g_sonic_pc.screen_mode;
+         const uint16_t visible_width = title_wide_width;
+         using Panorama = NdsSonicPanorama;
+@@ -5194,8 +5218,11 @@
+             panorama_lcds = 3u;
+         } else if (use_panorama && visible_width > 256) {
+             panorama_lcds = view.visible_lcds();
+-            if (view.opening_art || view.special_intro_art)
++            if (view.opening_art)
+                 panorama_lcds = 0;
++            else if (scene == SonicScene::SpecialStageIntro ||
++                     scene == SonicScene::SpecialStageEmeralds)
++                panorama = Panorama::Special;
+             else if (view.character_art) {
+                 panorama = Panorama::CharacterArt;
+                 panorama_lcds = 1u;
+@@ -5214,7 +5241,8 @@
+                 panorama = Panorama::StageReady;
+             else if (scene == SonicScene::Results)
+                 panorama = Panorama::Results;
+-            else if (scene == SonicScene::Gameplay || scene == SonicScene::StageIntro)
++            else if (scene == SonicScene::Gameplay || scene == SonicScene::StageIntro ||
++                     (scene == SonicScene::Other && continuous_camera.active()))
+                 panorama = Panorama::Gameplay;
+             else if (view.boss_panel || view.special_stage_play || scene == SonicScene::SpecialStageIntro ||
+                      scene == SonicScene::SpecialStageEmeralds || scene == SonicScene::BossTransition ||
+@@ -5225,25 +5253,6 @@
+         }
+         nds_gpu2d_set_sonic_panorama(panorama, panorama_lcds, visible_width, kSonicHudInsets[g_sonic_pc.hud_inset]);
+         if (panorama == Panorama::WorldMap) nds_gpu2d_set_sonic_world_map(scene_work);
+-        if (!presentation.separate && !presentation.gl_top && g_sonic_pc.screen_mode &&
+-            (view.focus < 0 || view.player || view.boss_panel || view.special_stage_play) &&
+-            !runtime_menu_open() && !sonic_menu_paused &&
+-            !(bus_debug_read8(9, 0x022c4ef0u) & 1u)) {
+-            for (int lcd = 0; lcd < 2; ++lcd) {
+-                const auto* pixels = nds_gpu2d_framebuffer(lcd);
+-                const bool rings = view.special_stage_play && sonic_rings_panel(pixels);
+-                if (rings || (view.boss_panel && sonic_boss_panel(pixels))) {
+-                    view.panel_lcd = lcd;
+-                    view.rings_panel = rings;
+-                    view.special_stage_tap =
+-                        rings && sonic_has_tap_timing_bar(nds_gpu2d_framebuffer(1 - lcd));
+-                    view.player = view.player || rings;
+-                    view.focus = 1 - lcd;
+-                    view.pan_gameplay = false;
+-                    break;
+-                }
+-            }
+-        }
+         static const bool predict_switch = [] {
+             const char* value = std::getenv("NDS_SONIC_PREDICT_SWITCH");
+             return value && std::strcmp(value, "1") == 0;
+@@ -5289,41 +5298,22 @@
+         // Direct-present frames skip the adaptive compositor, so the HD
+         // surfaces must be invalidated here rather than inside it.
+         nds_gpu2d_invalidate_hd_frame();
+-        if ((options.adaptive_screens & NDS_ADAPTIVE_TOP) &&
+-            !nds_gpu2d_direct_present_frame_active())
+-            top_pixels =
+-                nds_gpu2d_adaptive_framebuffer(0, &top_width);
+-        else if (nds_gpu2d_direct_present_frame_active())
++        const auto* panorama_top = (panorama_lcds & 1u)
++            ? nds_gpu2d_sonic_panorama(0, panorama, &top_width) : nullptr;
++        const auto* panorama_bottom = (panorama_lcds & 2u)
++            ? nds_gpu2d_sonic_panorama(1, panorama, &bottom_width) : nullptr;
++        if (panorama_top) {
++            top_pixels = panorama_top;
++        } else if ((options.adaptive_screens & NDS_ADAPTIVE_TOP) &&
++                   !nds_gpu2d_direct_present_frame_active()) {
++            top_pixels = nds_gpu2d_adaptive_framebuffer(0, &top_width);
++        } else if (nds_gpu2d_direct_present_frame_active()) {
+             top_width = nds_gpu3d_output_width();
+-        if (options.adaptive_screens & NDS_ADAPTIVE_BOTTOM)
++        }
++        if (panorama_bottom) {
++            bottom_pixels = panorama_bottom;
++        } else if (options.adaptive_screens & NDS_ADAPTIVE_BOTTOM) {
+             bottom_pixels = nds_gpu2d_adaptive_framebuffer(1, &bottom_width);
+-        if (panorama_lcds & 1u) {
+-            if (const auto* expanded = nds_gpu2d_sonic_panorama(0, panorama, &top_width))
+-                top_pixels = expanded;
+-        }
+-        if (panorama_lcds & 2u) {
+-            if (const auto* expanded = nds_gpu2d_sonic_panorama(1, panorama, &bottom_width))
+-                bottom_pixels = expanded;
+-        }
+-        if (visible_width > 256 && panorama == Panorama::Gameplay && view.focus == published_lcd) {
+-            uint16_t width = 256;
+-            const auto* wide = nds_gpu2d_sonic_wide_framebuffer(view.focus, &width);
+-            if (width > visible_width) {
+-                const int margin = (width - visible_width) / 2;
+-                wide_crop.resize(static_cast<size_t>(visible_width) * kScreenHeight);
+-                for (int y = 0; y < kScreenHeight; ++y)
+-                    std::copy_n(wide + y * width + margin, visible_width,
+-                                wide_crop.data() + y * visible_width);
+-                wide = wide_crop.data();
+-                width = visible_width;
+-            }
+-            if (width > 256 && view.focus == 0) {
+-                top_width = width;
+-                top_pixels = wide;
+-            } else if (width > 256) {
+-                bottom_width = width;
+-                bottom_pixels = wide;
+-            }
+         }
+         if (visible_width > kScreenWidth && !sonic_menu_paused &&
+             panorama != Panorama::None && panorama_lcds) {

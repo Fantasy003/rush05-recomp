@@ -76,14 +76,18 @@ const char* const kSonicCameraFovChoices[] = {
 static_assert(std::size(kSonicCameraFovChoices) == kSonicCameraFovMaxChoice + 1);
 const char* kSonicBattleRoles[3]{};
 
+// The renderer allocates its scanout width once at startup. The menu can
+// save another aspect for the next launch without changing this session.
+int g_sonic_active_aspect_mode = 0;
+
 void sonic_pc_window_pixels(int& width, int& height, bool separate = false) {
     static constexpr int sizes[9][2]={{0,0},{640,480},{800,600},{1024,768},
         {1280,720},{1600,900},{1920,1080},{2560,1440},{3840,2160}};
     width = sizes[g_sonic_pc.resolution][0];
     height = sizes[g_sonic_pc.resolution][1];
     if (g_sonic_pc.screen_mode && !separate) {
-        const auto aspect = kSonicAspectRatios[g_sonic_pc.aspect_mode];
-        if (!height) height = g_sonic_pc.aspect_mode == 0 ? 576 : 720;
+        const auto aspect = kSonicAspectRatios[g_sonic_active_aspect_mode];
+        if (!height) height = g_sonic_active_aspect_mode == 0 ? 576 : 720;
         height -= height % aspect.height;
         width = height * aspect.width / aspect.height;
         return;

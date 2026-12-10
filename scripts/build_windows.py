@@ -54,6 +54,8 @@ def apply_patches(nds, ui):
         (nds, "sonic-display.patch"),
         (nds, "sonic-hardware.patch"),
         (nds, "sonic-frame-pacing.patch"),
+        (nds, "sonic-wide-scanout.patch"),
+        (nds, "sonic-panorama-layers.patch"),
         (ui, "recomp-ui.patch"),
     )
     for checkout, name in patches:

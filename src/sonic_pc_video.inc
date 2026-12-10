@@ -223,9 +223,13 @@ class SonicContinuousCamera {
     };
     static constexpr std::array<int, 2> lcd_extent{256, 192};
 
-    static unsigned piston_event_type(uint32_t event) {
+    static unsigned stage_event_type(uint32_t event) {
         if (event < 0x02000000u || event > 0x023ffff8u || (event & 1u)) return 0;
-        const unsigned id = halfword(event + 2u);
+        return halfword(event + 2u);
+    }
+
+    static unsigned piston_event_type(uint32_t event) {
+        const unsigned id = stage_event_type(event);
         return id == 0xa0u || id == 0xa1u ? id : 0;
     }
 
@@ -383,12 +387,13 @@ public:
     }
 
     static uint32_t piston_scan_flags(uint32_t flags, uint32_t event) {
-        // A camera jump can carry an unspawned piston past the loader's edge
-        // band. Retry it anywhere in the normal scan rectangle. The loader
-        // already skips events whose live tasks own their map entries.
-        if (flags && wider_view_ && independent_stage_view() && piston_event_type(event))
-            return 0;
-        return flags;
+        if (!flags || !wider_view_ || !independent_stage_view()) return flags;
+        // A moving camera can carry these events past the loader's edge
+        // band. The caller has already checked the current bounds and whether
+        // a live task owns the entry. Free entries can spawn inside the view.
+        const unsigned type = stage_event_type(event);
+        constexpr unsigned waterPalaceEnemy = 0x8fu;
+        return type == waterPalaceEnemy || type == 0xa0u || type == 0xa1u ? 0 : flags;
     }
 
     static uint32_t piston_tile_position_matrix(uint32_t base, unsigned tile_flip, uint32_t animator) {
@@ -689,6 +694,10 @@ SonicFrameView sonic_frame_view(bool separate, bool menu_open, int main_lcd,
     const bool selected = map_stats || menu_art || zone_dialog ||
         scene == SonicScene::ZoneActSelect || scene == SonicScene::Selection;
     const bool single_screen = !separate && g_sonic_pc.screen_mode;
+    // A blanked engine has no published LCD, but POWCNT1 still routes it.
+    // Keep focused scenes on that canvas throughout the display-mode switch.
+    if (single_screen && main_lcd < 0)
+        main_lcd = (nds_powercontrol9() & 0x8000u) ? 0 : 1;
     const bool compose_menu = single_screen && menu_art;
     const bool show_map_stats = single_screen && map_stats;
     const bool map_menu = zone_dialog || scene == SonicScene::ZonePause ||
@@ -1035,20 +1044,20 @@ bool sonic_upload_pc_raster(FrontendPresentation& p, int screen, int lcd,
     return false;
 }
 
-void sonic_upload_native_texture(FrontendPresentation& p, int screen,
+bool sonic_upload_native_texture(FrontendPresentation& p, int screen,
                                  const uint32_t* pixels, int width) {
     float old_width = 0;
     auto*& texture = p.textures[screen];
     if (!texture || !SDL_GetTextureSize(texture, &old_width, nullptr) || old_width != width) {
         auto* replacement = SDL_CreateTexture(p.renderers[screen], SDL_PIXELFORMAT_ARGB8888,
             SDL_TEXTUREACCESS_STREAMING, width, kScreenHeight);
-        if (!replacement) return;
+        if (!replacement) return false;
         SDL_SetTextureScaleMode(replacement, g_sonic_pc.filter == 1
             ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST);
         if (texture) SDL_DestroyTexture(texture);
         texture = replacement;
     }
-    SDL_UpdateTexture(texture, nullptr, pixels, width * sizeof(uint32_t));
+    return SDL_UpdateTexture(texture, nullptr, pixels, width * sizeof(uint32_t));
 }
 
 void sonic_upload_screen(FrontendPresentation& p, int screen, int lcd, const uint32_t* pixels,
@@ -1105,9 +1114,42 @@ const uint32_t* sonic_opening_foreground(std::vector<uint32_t>& pixels,
     return pixels.data();
 }
 
+const uint32_t* sonic_special_intro_artwork(std::vector<uint32_t>& pixels,
+                                            const uint32_t* native) {
+    constexpr int count = kScreenWidth * kScreenHeight;
+    constexpr int stripe_width = 4;
+    pixels.assign(native, native + count);
+    std::array<uint16_t, count> queue;
+    size_t end = 0;
+    const auto enqueue = [&](int index) {
+        const int column = index % kScreenWidth;
+        const uint32_t stripe = native[index - column];
+        if (column >= stripe_width && pixels[index] && pixels[index] == stripe) {
+            pixels[index] = 0;
+            queue[end++] = static_cast<uint16_t>(index);
+        }
+    };
+    for (int x = stripe_width; x < kScreenWidth; ++x) {
+        enqueue(x);
+        enqueue(count - kScreenWidth + x);
+    }
+    for (int y = 1; y < kScreenHeight - 1; ++y) {
+        enqueue(y * kScreenWidth + stripe_width);
+        enqueue((y + 1) * kScreenWidth - 1);
+    }
+    for (size_t start = 0; start < end; ++start) {
+        const int index = queue[start];
+        if (index % kScreenWidth > stripe_width) enqueue(index - 1);
+        if (index % kScreenWidth < kScreenWidth - 1) enqueue(index + 1);
+        if (index >= kScreenWidth) enqueue(index - kScreenWidth);
+        if (index < count - kScreenWidth) enqueue(index + kScreenWidth);
+    }
+    return pixels.data();
+}
+
 void sonic_draw_special_intro(SDL_Renderer* renderer, SDL_Texture* artwork,
                               SDL_Texture* foreground, const SDL_Rect& screen,
-                              const SDL_Rect& canvas) {
+                              const SDL_Rect& canvas, SDL_Texture* panorama) {
     const auto position = [&](SDL_FRect rect) {
         const float sx = screen.w / 256.0f;
         const float sy = screen.h / 192.0f;
@@ -1117,8 +1159,24 @@ void sonic_draw_special_intro(SDL_Renderer* renderer, SDL_Texture* artwork,
     const SDL_FRect striped_edge{0, 0, 4, 192};
     const SDL_FRect backdrop{float(canvas.x), float(canvas.y), float(canvas.w), float(canvas.h)};
     SDL_RenderTexture(renderer, artwork, &striped_edge, &backdrop);
-    const SDL_FRect logo{0, 39, 256, 119};
-    const SDL_FRect logo_dest = position({5, 50, 169, 76});
+    if (panorama && canvas.w > screen.w) {
+        constexpr float marquee_height = 51;
+        const float left_width = float(screen.x - canvas.x);
+        const float right_edge = float(screen.x + screen.w - canvas.x);
+        const float right_width = canvas.w - right_edge;
+        const SDL_FRect left{0, 0, left_width, marquee_height};
+        const SDL_FRect right{right_edge, 0, right_width, marquee_height};
+        const SDL_FRect left_target{backdrop.x, backdrop.y, left_width, marquee_height};
+        const SDL_FRect right_target{backdrop.x + right_edge, backdrop.y, right_width, marquee_height};
+        SDL_RenderTexture(renderer, panorama, &left, &left_target);
+        SDL_RenderTexture(renderer, panorama, &right, &right_target);
+    }
+    // Only the logo is resized. The stripe pattern stays at one phase and
+    // scale across the full image.
+    const SDL_FRect logo{4, 39, 252, 119};
+    constexpr float logo_scale = 169.0f / 256.0f;
+    const SDL_FRect logo_dest = position({5 + logo.x * logo_scale, 50,
+                                          logo.w * logo_scale, logo.h * logo_scale});
     SDL_RenderTexture(renderer, artwork, &logo, &logo_dest);
 
     float width = 256;
