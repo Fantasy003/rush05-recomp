@@ -1,0 +1,70 @@
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -3257,6 +3257,10 @@
+ 
+ extern "C" void nds_sonic_restore_render_origin() {
+     SonicContinuousCamera::restore_render_origin();
++}
++
++extern "C" uint32_t nds_sonic_room_camera_value(uint32_t base, unsigned field, uint32_t value) {
++    return SonicContinuousCamera::room_camera_value(base, field, value);
+ }
+ 
+ extern "C" uint16_t nds_sonic_object_cull_scale(unsigned axis, uint16_t original) {
+@@ -6208,6 +6212,7 @@
+ extern "C" void nds_sonic_begin_native_camera() {}
+ extern "C" void nds_sonic_latch_render_origin() {}
+ extern "C" void nds_sonic_restore_render_origin() {}
++extern "C" uint32_t nds_sonic_room_camera_value(uint32_t, unsigned, uint32_t value) { return value; }
+ extern "C" uint32_t nds_sonic_segment_cull_limit(unsigned, uint32_t original) { return original; }
+ extern "C" void nds_sonic_prepare_segment_sprite(uint32_t, uint32_t) {}
+ extern "C" uint32_t nds_sonic_piston_cull_extent(unsigned, uint32_t original, uint32_t) { return original; }
+--- a/runner/src/frontend.h
++++ b/runner/src/frontend.h
+@@ -530,6 +530,7 @@
+ extern "C" void nds_sonic_begin_native_camera();
+ extern "C" void nds_sonic_latch_render_origin();
+ extern "C" void nds_sonic_restore_render_origin();
++extern "C" uint32_t nds_sonic_room_camera_value(uint32_t base, unsigned field, uint32_t value);
+ extern "C" uint32_t nds_sonic_segment_cull_limit(unsigned axis, uint32_t original);
+ extern "C" void nds_sonic_prepare_segment_sprite(uint32_t object, uint32_t animator);
+ extern "C" uint32_t nds_sonic_piston_cull_extent(unsigned below, uint32_t original, uint32_t object);
+--- a/runner/src/tier3.cpp
++++ b/runner/src/tier3.cpp
+@@ -474,7 +474,8 @@
+             std::array<bool, 1024> pages{};
+             for (const uint32_t addr : {0x02334dccu, 0x0206a5ecu, 0x02339dd4u,
+                                        0x02343decu, 0x02068e68u, 0x0206bad0u,
+-                                       0x02032924u, 0x0206c420u, 0x02323004u})
++                                       0x02032924u, 0x0206c420u, 0x02323004u,
++                                       0x023084d8u})
+                 pages[(addr >> 12) & 1023u] = true;
+             return pages;
+         }();
+@@ -559,6 +560,26 @@
+                 ic.R[2] = nds_sonic_segment_cull_limit(0, ic.R[2]);
+             if (fetch_addr == 0x0232302cu && in.raw == 0xe28310e0u)
+                 ic.R[1] = nds_sonic_segment_cull_limit(1, ic.R[1]);
++        }
++        if (sonic_arm && fetch_addr >= 0x023084d8u && fetch_addr <= 0x023085bcu) {
++            // Enemy waves wait for the authored camera to reach all four
++            // chamber boundaries. A widescreen viewport can be wider than
++            // the room, so feed the native origin and span to these loads.
++            // The original loads still run and account for the bus cycles.
++            unsigned field = 0;
++            switch (fetch_addr) {
++            case 0x023084d8u: if (in.raw == 0xe5951004u) field = 4u; break;
++            case 0x02308524u: if (in.raw == 0xe5901008u) field = 8u; break;
++            case 0x02308564u: if (in.raw == 0xe1d521feu) field = 0x1eu; break;
++            case 0x02308568u: if (in.raw == 0xe5953004u) field = 4u; break;
++            case 0x023085b8u: if (in.raw == 0xe1d012f0u) field = 0x20u; break;
++            case 0x023085bcu: if (in.raw == 0xe5902008u) field = 8u; break;
++            }
++            if (field) {
++                const unsigned source = (in.raw >> 16) & 15u;
++                const unsigned target = (in.raw >> 12) & 15u;
++                ic.R[target] = nds_sonic_room_camera_value(ic.R[source], field, ic.R[target]);
++            }
+         }
+         if (sonic_arm && (sonic_cull_x || sonic_cull_y)) {
+             ic.R[4] = static_cast<uint32_t>(static_cast<int16_t>(

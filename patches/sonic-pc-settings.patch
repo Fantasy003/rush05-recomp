@@ -1,0 +1,252 @@
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -961,6 +961,7 @@
+     for (;;) {
+         const uint32_t frames = nds_spu_read_output(samples.data(), 1024);
+         if (!frames) break;
++        sonic_pc_mix_audio(samples.data(), frames, g_sonic_pc.audio_output != 0, g_sonic_pc.audio_volume);
+         bool pushed = false;
+         while (!pushed) {
+ #if defined(NDS_HAVE_SDL3)
+@@ -1400,6 +1401,8 @@
+         const char* name = SDL_GetRendererName(renderer);
+         std::fprintf(stderr, "[sdl] render driver: %s\n",
+                      name ? name : "(unknown)");
++        if (g_sonic_pc.vsync && !SDL_SetRenderVSync(renderer, 1))
++            std::fprintf(stderr, "[sdl] Saved V-Sync unavailable: %s\n", SDL_GetError());
+     }
+ #else
+     SDL_Renderer* renderer = SDL_CreateRenderer(
+@@ -1409,6 +1412,28 @@
+ #endif
+     return renderer;
+ }
++
++#if defined(NDS_HAVE_SDL3)
++bool sonic_apply_vsync(FrontendPresentation& presentation, bool enabled) {
++    std::array<int, 2> previous{};
++    const int count = presentation.separate ? 2 : 1;
++    for (int screen = 0; screen < count; ++screen) {
++        if (!presentation.renderers[screen] ||
++            !SDL_GetRenderVSync(presentation.renderers[screen], &previous[screen])) return false;
++    }
++    const int interval = enabled ? 1 : 0;
++    for (int screen = 0; screen < count; ++screen) {
++        if (previous[screen] == interval || SDL_SetRenderVSync(presentation.renderers[screen], interval))
++            continue;
++        for (int restore = 0; restore < screen; ++restore) {
++            if (previous[restore] != interval)
++                SDL_SetRenderVSync(presentation.renderers[restore], previous[restore]);
++        }
++        return false;
++    }
++    return true;
++}
++#endif
+ 
+ SDL_Window* create_window(const char* title, int x, int y, int w, int h,
+                           uint64_t flags) {
+@@ -3251,7 +3276,7 @@
+     const auto sonic_settings_path=sonic_pc_settings_path(options.runtime_settings_path);
+     sonic_pc_load(sonic_settings_path);
+     g_sonic_active_aspect_mode = g_sonic_pc.aspect_mode;
+-    if (g_sonic_active_aspect_mode != 0 && !g_sonic_pc.dual_monitors)
++    if (g_sonic_active_aspect_mode != 0)
+         g_sonic_pc.screen_mode = 1;
+     options.screen_layout=NdsScreenLayout::Stacked;
+     options.fullscreen=NdsFullscreenMode::Off;
+@@ -3361,7 +3386,8 @@
+                           presentation.gl_top);
+     const bool hd_textures = g_sonic_pc.hd_textures != 0;
+     nds_texture_upscale_set_factor(hd_textures ? 4 : options.texture_upscale);
+-    const int requested_raster = sonic_texture_raster_preset();
++    const int requested_raster = nds_gpu3d_renderer_prefers_compute()
++        ? sonic_texture_raster_preset() : 0;
+ 
+ #if defined(NDS_HAVE_COMPUTE_RENDERER)
+     // Activate only after every fallible visible-frontend allocation. From
+@@ -3572,6 +3598,18 @@
+     RuntimeMenuState runtime_menu_state{};
+     runtime_menu_state.running=&running;
+     runtime_menu_state.settings_path=sonic_settings_path;
++    runtime_menu_state.separate = presentation.separate;
++    runtime_menu_state.scaled_raster_available = nds_gpu3d_renderer_prefers_compute() &&
++        !presentation.gl_top && !options.adaptive_screens && options.internal_resolution == 1;
++#if defined(NDS_HAVE_SDL3)
++    if (!presentation.gl_top) {
++        runtime_menu_state.apply_vsync = [&](bool enabled) {
++            if (!sonic_apply_vsync(presentation, enabled)) return false;
++            sonic_reset_history(presentation);
++            return true;
++        };
++    }
++#endif
+     runtime_menu_state.apply_display = [&](const SonicPcPreferences& previous) {
+         const int old_aspect = g_sonic_active_aspect_mode;
+         if (g_sonic_pc.aspect_mode != old_aspect &&
+@@ -6167,9 +6205,11 @@
+     SDL_FRect viewport{};
+     int output_width = 0;
+     int output_height = 0;
++    int vsync = -1;
+     if (g_sonic_renderer) {
+         SDL_GetRenderLogicalPresentationRect(g_sonic_renderer, &viewport);
+         SDL_GetRenderOutputSize(g_sonic_renderer, &output_width, &output_height);
++        if (!SDL_GetRenderVSync(g_sonic_renderer, &vsync)) vsync = -1;
+     }
+     std::string out="{\"active\":"+std::to_string(g_sonic_window?1:0)+
+         ",\"screen_mode\":"+std::to_string(g_sonic_pc.screen_mode)+
+@@ -6195,6 +6235,13 @@
+         ",\"output_width\":"+std::to_string(output_width)+
+         ",\"output_height\":"+std::to_string(output_height)+
+         ",\"filter\":"+std::to_string(g_sonic_pc.filter)+
++        ",\"vsync\":"+std::to_string(vsync)+
++        ",\"audio_output\":"+std::to_string(g_sonic_pc.audio_output)+
++        ",\"audio_volume\":"+std::to_string(g_sonic_pc.audio_volume)+
++        ",\"renderer_backend\":"+std::to_string(g_sonic_pc.renderer_backend)+
++        ",\"lcd_layout\":"+std::to_string(g_sonic_pc.lcd_layout)+
++        ",\"lcd_gap\":"+std::to_string(g_sonic_pc.lcd_gap)+
++        ",\"hud_inset\":"+std::to_string(g_sonic_pc.hud_inset)+
+         ",\"dual_monitors\":"+std::to_string(g_sonic_pc.dual_monitors)+
+         ",\"dual_monitors_active\":"+std::to_string(g_input_debug.active && g_input_debug.separate ? 1 : 0)+
+         ",\"glove_cursor\":"+std::to_string(g_sonic_window && SDL_GetCursor() != SDL_GetDefaultCursor() ? 1 : 0)+
+--- a/runner/src/gpu3d.h
++++ b/runner/src/gpu3d.h
+@@ -26,6 +26,9 @@
+     Invalid,
+ };
+ 
++// The title can supply a preference before initialization; the environment
++// still provides an explicit diagnostic override.
++void nds_gpu3d_set_renderer_preference(NdsGpu3dRendererPolicy preference);
+ // NDS_3D_RENDERER is intentionally an override: an absent/empty value means
+ // Auto, which prefers OpenGL ComputeRenderer when it was built and otherwise
+ // retains threaded software. Explicit Compute is fail-loud.
+--- a/runner/src/gpu3d.cpp
++++ b/runner/src/gpu3d.cpp
+@@ -598,10 +598,16 @@
+     nds_gpu3d_use_soft_renderer(g_soft_threaded);
+ }
+ 
++static NdsGpu3dRendererPolicy g_renderer_preference = NdsGpu3dRendererPolicy::Auto;
++
++void nds_gpu3d_set_renderer_preference(NdsGpu3dRendererPolicy preference) {
++    g_renderer_preference = preference;
++}
++
+ NdsGpu3dRendererPolicy nds_gpu3d_renderer_policy() {
+     const char* const value = std::getenv("NDS_3D_RENDERER");
+-    if (!value || !*value || std::strcmp(value, "auto") == 0)
+-        return NdsGpu3dRendererPolicy::Auto;
++    if (!value || !*value) return g_renderer_preference;
++    if (std::strcmp(value, "auto") == 0) return NdsGpu3dRendererPolicy::Auto;
+     if (std::strcmp(value, "soft") == 0)
+         return NdsGpu3dRendererPolicy::Soft;
+     if (std::strcmp(value, "compute") == 0)
+@@ -627,8 +633,8 @@
+ }
+ 
+ bool nds_gpu3d_renderer_requires_compute() {
+-    return nds_gpu3d_renderer_policy() ==
+-           NdsGpu3dRendererPolicy::Compute;
++    const char* value = std::getenv("NDS_3D_RENDERER");
++    return value && std::strcmp(value, "compute") == 0;
+ }
+ 
+ bool nds_gpu3d_compute_renderer_built() {
+--- a/runner/src/melonds_compute/ComputeHost.cpp
++++ b/runner/src/melonds_compute/ComputeHost.cpp
+@@ -675,7 +675,7 @@
+     const NdsGpu3dRendererPolicy policy = nds_gpu3d_renderer_policy();
+     if (policy == NdsGpu3dRendererPolicy::Soft) return true;
+     if (g_active) return true;
+-    const bool required = policy == NdsGpu3dRendererPolicy::Compute;
++    const bool required = nds_gpu3d_renderer_requires_compute();
+     auto fail_or_fallback = [&](const char* reason) {
+         nds_gpu3d_restore_soft_renderer();
+         release_host_objects();
+--- a/runner/src/main.cpp
++++ b/runner/src/main.cpp
+@@ -1471,28 +1471,6 @@
+                          "faithful unbounded path.\n");
+     }
+ 
+-    const NdsGpu3dRendererPolicy renderer_policy =
+-        nds_gpu3d_renderer_policy();
+-    if (renderer_policy == NdsGpu3dRendererPolicy::Invalid) {
+-        std::fprintf(stderr,
+-                     "invalid NDS_3D_RENDERER "
+-                     "(expected auto, soft, or compute)\n");
+-        return 2;
+-    }
+-    if (renderer_policy == NdsGpu3dRendererPolicy::Compute &&
+-        !nds_gpu3d_compute_renderer_built()) {
+-        std::fprintf(stderr,
+-            "NDS_3D_RENDERER=compute requested but this runner was "
+-            "built without NDS_ENABLE_COMPUTE_RENDERER\n");
+-        return 2;
+-    }
+-    const bool compute_preferred =
+-        renderer_policy != NdsGpu3dRendererPolicy::Soft &&
+-        nds_gpu3d_compute_renderer_built();
+-    std::fprintf(stderr, "[gpu3d] renderer policy: %s (preferred: %s)\n",
+-                 nds_gpu3d_renderer_policy_name(renderer_policy),
+-                 compute_preferred ? "OpenGL 4.3 compute"
+-                                   : "threaded software");
+     for (const char* name : {
+              "NDS_COMPUTE_READBACK_OVERLAP",
+              "NDS_COMPUTE_DIRECT_PRESENT",
+@@ -1737,6 +1715,42 @@
+             return 1;
+         }
+     }
++    const bool sonic_profile = !frontend_options.runtime_settings_path.empty() &&
++        rom_sha1 == "bc617530bb9b6e4179f2e54d7816c38676812dde";
++    if (sonic_profile) {
++        sonic_pc_load(sonic_pc_settings_path(frontend_options.runtime_settings_path));
++        constexpr NdsGpu3dRendererPolicy preferences[] = {
++            NdsGpu3dRendererPolicy::Auto, NdsGpu3dRendererPolicy::Soft, NdsGpu3dRendererPolicy::Compute
++        };
++        auto preference = preferences[g_sonic_pc.renderer_backend];
++        if (preference == NdsGpu3dRendererPolicy::Compute && !nds_gpu3d_compute_renderer_built()) {
++            std::fprintf(stderr, "[gpu3d] Saved OpenGL backend unavailable; using software\n");
++            preference = NdsGpu3dRendererPolicy::Soft;
++        }
++        nds_gpu3d_set_renderer_preference(preference);
++    }
++    const NdsGpu3dRendererPolicy renderer_policy =
++        nds_gpu3d_renderer_policy();
++    if (renderer_policy == NdsGpu3dRendererPolicy::Invalid) {
++        std::fprintf(stderr,
++                     "invalid NDS_3D_RENDERER "
++                     "(expected auto, soft, or compute)\n");
++        return 2;
++    }
++    if (renderer_policy == NdsGpu3dRendererPolicy::Compute &&
++        !nds_gpu3d_compute_renderer_built()) {
++        std::fprintf(stderr,
++            "NDS_3D_RENDERER=compute requested but this runner was "
++            "built without NDS_ENABLE_COMPUTE_RENDERER\n");
++        return 2;
++    }
++    const bool compute_preferred =
++        renderer_policy != NdsGpu3dRendererPolicy::Soft &&
++        nds_gpu3d_compute_renderer_built();
++    std::fprintf(stderr, "[gpu3d] renderer policy: %s (preferred: %s)\n",
++                 nds_gpu3d_renderer_policy_name(renderer_policy),
++                 compute_preferred ? "OpenGL 4.3 compute"
++                                   : "threaded software");
+     std::string save_path;
+     if (!rom.empty() && !save_disabled) {
+         if (!cli_save_path.empty()) {
+@@ -2051,9 +2065,7 @@
+             "(LLE-faithful, reads real firmware dump over SPI)\n");
+     }
+ 
+-    if (!frontend_options.runtime_settings_path.empty() &&
+-        rom_sha1 == "bc617530bb9b6e4179f2e54d7816c38676812dde") {
+-        sonic_pc_load(sonic_pc_settings_path(frontend_options.runtime_settings_path));
++    if (sonic_profile) {
+         const unsigned language = g_sonic_pc.game_language ? 5u : 1u;
+         if (!nds_apply_user_language(fw, language)) {
+             std::fprintf(stderr, "[firmware] Cannot set the game language\n");

@@ -1,0 +1,501 @@
+--- a/runner/src/io.cpp
++++ b/runner/src/io.cpp
+@@ -6,11 +6,13 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
+ #include <ctime>
++#include <future>
+ #include <vector>
+ 
+ #include "battery_save.h"
+@@ -132,6 +134,33 @@
+ bool     g_cart_has_ir = false;
+ uint8_t  g_cart_ir_cmd = 0;
+ std::string g_cart_save_path;
++using CartSaveClock = std::chrono::steady_clock;
++constexpr auto kCartSaveCoalesce = std::chrono::milliseconds(80);
++bool g_cart_save_deferred = false;
++CartSaveClock::time_point g_cart_save_due;
++std::future<bool> g_cart_save_task;
++
++bool write_cart_save(const std::string& path, const std::vector<uint8_t>& bytes) {
++    std::string error;
++    if (!nds_battery_save_write_atomic(path, bytes.data(), bytes.size(), &error)) {
++        std::fprintf(stderr, "[save] flush failed for %s: %s\n", path.c_str(), error.c_str());
++        return false;
++    }
++    std::fprintf(stderr, "[save] wrote %zu bytes to %s\n", bytes.size(), path.c_str());
++    return true;
++}
++
++void finish_cart_save_task() {
++    if (!g_cart_save_task.valid()) return;
++    try {
++        if (g_cart_save_task.get()) return;
++    } catch (const std::exception& error) {
++        std::fprintf(stderr, "[save] worker failed: %s\n", error.what());
++    }
++    g_cart_backup.dirty = true;
++    if (g_cart_save_due == CartSaveClock::time_point{})
++        g_cart_save_due = CartSaveClock::now() + kCartSaveCoalesce;
++}
+ bool g_cart_persistence_detached = false;
+ bool g_cart_detached_warning_emitted = false;
+ 
+@@ -1706,8 +1735,16 @@
+ uint8_t cart_sram_spi_write(uint8_t val, uint32_t pos, bool last) {
+     const uint8_t result =
+         nds_cart_backup_spi_write(g_cart_backup, val, pos, last);
+-    if (last && g_cart_backup.dirty && !g_cart_save_path.empty())
+-        nds_io_flush_cartridge_save();
++    if (last && g_cart_backup.dirty && !g_cart_save_path.empty()) {
++        if (!g_cart_save_deferred) {
++            nds_io_flush_cartridge_save();
++        } else if (!g_cart_persistence_detached &&
++                   g_cart_save_due == CartSaveClock::time_point{}) {
++            // EEPROM writes arrive one page at a time. Coalesce the burst
++            // and pass an immutable SRAM snapshot to the disk writer.
++            g_cart_save_due = CartSaveClock::now() + kCartSaveCoalesce;
++        }
++    }
+     return result;
+ }
+ 
+@@ -2036,10 +2073,41 @@
+ }
+ 
+ void nds_io_set_cartridge_save_path(const char* path) {
++    finish_cart_save_task();
++    g_cart_save_due = {};
+     g_cart_save_path = path ? path : "";
+ }
+ 
++void nds_io_set_deferred_cartridge_save(bool enabled) {
++    g_cart_save_deferred = enabled;
++}
++
++void nds_io_service_cartridge_save() {
++    if (!g_cart_save_deferred) return;
++    if (g_cart_save_task.valid()) {
++        if (g_cart_save_task.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
++            return;
++        finish_cart_save_task();
++    }
++    if (g_cart_save_due == CartSaveClock::time_point{} || g_cart_persistence_detached ||
++        CartSaveClock::now() < g_cart_save_due) return;
++    // SRAM remains scheduler-owned. The worker only sees values captured here.
++    try {
++        g_cart_save_task = std::async(std::launch::async,
++            [path = g_cart_save_path, bytes = g_cart_backup.sram] {
++                return write_cart_save(path, bytes);
++            });
++        g_cart_backup.dirty = false;
++        g_cart_save_due = {};
++    } catch (const std::exception& error) {
++        std::fprintf(stderr, "[save] scheduling failed: %s\n", error.what());
++        g_cart_save_due = CartSaveClock::now() + kCartSaveCoalesce;
++    }
++}
++
+ bool nds_io_flush_cartridge_save() {
++    finish_cart_save_task();
++    g_cart_save_due = {};
+     if (!g_cart_backup.dirty || g_cart_save_path.empty())
+         return true;
+     if (g_cart_persistence_detached) {
+@@ -2051,17 +2119,9 @@
+         }
+         return true;
+     }
+-    std::string error;
+-    if (!nds_battery_save_write_atomic(
+-            g_cart_save_path, g_cart_backup.sram.data(),
+-            g_cart_backup.sram.size(), &error)) {
+-        std::fprintf(stderr, "[save] flush failed for %s: %s\n",
+-                     g_cart_save_path.c_str(), error.c_str());
++    if (!write_cart_save(g_cart_save_path, g_cart_backup.sram))
+         return false;
+-    }
+     g_cart_backup.dirty = false;
+-    std::fprintf(stderr, "[save] wrote %zu bytes to %s\n",
+-                 g_cart_backup.sram.size(), g_cart_save_path.c_str());
+     return true;
+ }
+ 
+@@ -2071,7 +2131,7 @@
+         return false;
+     *data = g_cart_backup.sram.data();
+     *size = static_cast<uint32_t>(g_cart_backup.sram.size());
+-    *dirty = g_cart_backup.dirty;
++    *dirty = g_cart_backup.dirty || g_cart_save_task.valid();
+     return true;
+ }
+ 
+@@ -2774,7 +2834,7 @@
+     out->backup_cmd = g_cart_backup.cmd;
+     out->backup_status = g_cart_backup.status;
+     out->backup_addr = g_cart_backup.addr;
+-    out->backup_dirty = g_cart_backup.dirty ? 1u : 0u;
++    out->backup_dirty = (g_cart_backup.dirty || g_cart_save_task.valid()) ? 1u : 0u;
+     out->backup_persistence_detached =
+         g_cart_persistence_detached ? 1u : 0u;
+ 
+@@ -2903,6 +2963,10 @@
+         static_cast<NdsCartridgeSaveType>(in.backup_type);
+     g_cart_backup.config.size = in.backup_size;
+     g_cart_backup.sram = in.backup_data;
++    // Complete any write from the outgoing live session before installing
++    // the incoming savestate's cartridge bytes and detachment state.
++    finish_cart_save_task();
++    g_cart_save_due = {};
+     g_cart_backup.cmd = in.backup_cmd;
+     g_cart_backup.status = in.backup_status;
+     g_cart_backup.addr = in.backup_addr;
+--- a/runner/src/io.h
++++ b/runner/src/io.h
+@@ -348,5 +348,7 @@
+ // automatic writes to this canonical file until a fresh process boot.
+ void     nds_io_set_cartridge_save_path(const char* path);
+ bool     nds_io_flush_cartridge_save();
++void     nds_io_set_deferred_cartridge_save(bool enabled);
++void     nds_io_service_cartridge_save();
+ bool     nds_io_cartridge_save_snapshot(const uint8_t** data, uint32_t* size,
+                                         bool* dirty);
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -1392,6 +1392,13 @@
+         }
+     }
+     if (!renderer && prefer_gl) renderer = SDL_CreateRenderer(window, "opengl");
++#if defined(_WIN32)
++    // Keep the measured low-cost legacy presenter at standard rates. On
++    // high-refresh displays, DXGI flip presentation avoids the compositor
++    // copy that dropped scheduled D3D9 presents on this path.
++    if (!renderer && g_sonic_pc.frame_rate >= 2)
++        renderer = SDL_CreateRenderer(window, "direct3d11");
++#endif
+     if (!renderer) renderer = SDL_CreateRenderer(window, "direct3d");
+     if (!renderer) renderer = SDL_CreateRenderer(window, nullptr);
+     if (!renderer)
+@@ -1970,21 +1977,55 @@
+ constexpr uint64_t kSonicIdlePresentLeadNs = 1'000'000;
+ 
+ enum class SonicPresentType { Native, Blended, Repeated };
++enum class SonicPresentSegment { Startup, Menu, Settings, Gameplay, Transition };
+ struct SonicPresentSample {
+     uint64_t deadline;
+     uint64_t start;
+     uint64_t finish;
+     SonicPresentType type;
++    SonicPresentSegment segment;
++    SonicScene scene;
++    uint64_t guest_frame;
+ };
+ 
+ const char* sonic_present_trace_path = nullptr;
+ std::array<SonicPresentSample, 8192> sonic_present_samples{};
+ size_t sonic_present_sample_count = 0;
+-bool sonic_present_trace_gameplay = false;
++SonicPresentSegment sonic_present_segment = SonicPresentSegment::Startup;
++SonicScene sonic_present_scene = SonicScene::Other;
++uint64_t sonic_present_guest_frame = 0;
++
++SonicPresentSegment sonic_classify_present(SonicScene scene, bool settings, bool player) {
++    if (settings) return SonicPresentSegment::Settings;
++    switch (scene) {
++    case SonicScene::PublisherSplash:
++    case SonicScene::OpeningAnimation:
++    case SonicScene::TitleScreen:
++        return SonicPresentSegment::Startup;
++    case SonicScene::MainMenu:
++    case SonicScene::Options:
++    case SonicScene::CharacterSelect:
++    case SonicScene::Selection:
++    case SonicScene::ZoneMap:
++    case SonicScene::ZoneActSelect:
++    case SonicScene::ZoneDialog:
++        return SonicPresentSegment::Menu;
++    default:
++        if (player) return SonicPresentSegment::Gameplay;
++        return scene == SonicScene::Other && sonic_present_guest_frame < 180
++            ? SonicPresentSegment::Startup : SonicPresentSegment::Transition;
++    }
++}
++
++void sonic_trace_startup(const char* phase, uint64_t start_ns) {
++    if (!sonic_present_trace_path) return;
++    std::fprintf(stderr, "[sonic-startup] %s %.3f ms\n", phase,
++                 static_cast<double>(SDL_GetTicksNS() - start_ns) / 1e6);
++}
+ 
+ bool sonic_present(SDL_Renderer* renderer, int window, uint64_t deadline_ns,
+                    SonicPresentType type) {
+-    const bool trace = sonic_present_trace_path && sonic_present_trace_gameplay && window == 0;
++    const bool trace = sonic_present_trace_path && window == 0;
+     const uint64_t start = trace ? SDL_GetTicksNS() : 0;
+ #if defined(NDS_HAVE_SDL3)
+     const bool presented = SDL_RenderPresent(renderer);
+@@ -1994,7 +2035,8 @@
+ #endif
+     if (trace && presented) {
+         sonic_present_samples[sonic_present_sample_count++ % sonic_present_samples.size()] =
+-            {deadline_ns, start, SDL_GetTicksNS(), type};
++            {deadline_ns, start, SDL_GetTicksNS(), type, sonic_present_segment,
++             sonic_present_scene, sonic_present_guest_frame};
+     }
+     return presented;
+ }
+@@ -2003,15 +2045,17 @@
+     if (!sonic_present_trace_path) return;
+     FILE* file = std::fopen(sonic_present_trace_path, "w");
+     if (!file) return;
+-    std::fputs("deadline_ns,submit_start_ns,submit_end_ns,type\n", file);
++    std::fputs("deadline_ns,submit_start_ns,submit_end_ns,type,segment,scene,guest_frame\n", file);
+     const size_t count = std::min(sonic_present_sample_count, sonic_present_samples.size());
+     for (size_t i = sonic_present_sample_count - count; i < sonic_present_sample_count; ++i) {
+         const auto& sample = sonic_present_samples[i % sonic_present_samples.size()];
+-        std::fprintf(file, "%llu,%llu,%llu,%d\n",
++        constexpr const char* segments[] = {"startup", "menu", "settings", "gameplay", "transition"};
++        std::fprintf(file, "%llu,%llu,%llu,%d,%s,%d,%llu\n",
+             static_cast<unsigned long long>(sample.deadline),
+             static_cast<unsigned long long>(sample.start),
+             static_cast<unsigned long long>(sample.finish),
+-            static_cast<int>(sample.type));
++            static_cast<int>(sample.type), segments[static_cast<unsigned>(sample.segment)],
++            static_cast<int>(sample.scene), static_cast<unsigned long long>(sample.guest_frame));
+     }
+     std::fclose(file);
+ }
+@@ -3067,7 +3111,7 @@
+             sonic_reset_history(presentation);
+             wait_for_presentation(deadline_ns);
+             start = SDL_GetPerformanceCounter();
+-            if (sonic_present(renderer, 0, 0, SonicPresentType::Native)) ++ticks.native_presents;
++            if (sonic_present(renderer, 0, deadline_ns, SonicPresentType::Native)) ++ticks.native_presents;
+             ticks.swap += SDL_GetPerformanceCounter() - start;
+         }
+         return ticks;
+@@ -3142,7 +3186,7 @@
+     for (int monitor = 0; monitor < monitor_count; ++monitor) {
+         if (!(present_monitors & (1u << monitor))) continue;
+ #if defined(NDS_HAVE_SDL3)
+-        const bool presented = sonic_present(presentation.renderers[monitor], monitor, 0,
++        const bool presented = sonic_present(presentation.renderers[monitor], monitor, deadline_ns,
+                                              SonicPresentType::Native);
+         if (monitor == 0 && presented) ++ticks.native_presents;
+         if (monitor == 1) presentation.secondary_black = clear_secondary_to_black && presented;
+@@ -3206,6 +3250,10 @@
+ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
+     sonic_present_trace_path = std::getenv("NDS_SONIC_PRESENT_TRACE");
+     sonic_present_sample_count = 0;
++    sonic_present_segment = SonicPresentSegment::Startup;
++    sonic_present_scene = SonicScene::Other;
++    sonic_present_guest_frame = 0;
++    const uint64_t startup_begin = sonic_present_trace_path ? SDL_GetTicksNS() : 0;
+     NdsFrontendOptions options = initial_options;
+     const auto sonic_settings_path=sonic_pc_settings_path(options.runtime_settings_path);
+     sonic_pc_load(sonic_settings_path);
+@@ -3226,6 +3274,7 @@
+         std::fprintf(stderr, "[sdl] init failed: %s\n", SDL_GetError());
+         return 1;
+     }
++    sonic_trace_startup("sdl-initialized", startup_begin);
+     if (!sdl_set_thread_priority_high())
+         std::fprintf(stderr, "[sdl] thread priority unchanged: %s\n",
+                      SDL_GetError());
+@@ -3242,6 +3291,7 @@
+         SDL_Quit();
+         return 1;
+     }
++    sonic_trace_startup("windows-and-presenter", startup_begin);
+     g_sonic_window=presentation.windows[0];
+     g_sonic_renderer=presentation.renderers[0];
+     if(!sonic_apply_pc_video(presentation,options)){
+@@ -3361,6 +3411,7 @@
+     }
+ #endif
+ 
++    sonic_trace_startup("graphics-backend", startup_begin);
+     const auto governor_mode =
+         options.perf_governor_mode == NdsPerfGovernorMode::Auto &&
+         !g_sonic_pc.performance_governor
+@@ -3399,6 +3450,8 @@
+     int secondary_refresh_hz = 0;
+     uint64_t next_refresh_probe_ns = 0;
+     uint64_t real_deadline_ns = 0;
++    uint64_t menu_deadline_ns = 0;
++    uint64_t menu_interval_ns = 0;
+ 
+     AudioQueue audio_queue{};
+     SDL_AudioSpec want{};
+@@ -3912,6 +3965,7 @@
+         environment_u64("NDS_FRONTEND_SELFTEST_RELATIVE_MOUSE_VBLANK");
+     const bool sonic_rom = options.savestate_rom_sha1 ==
+         "bc617530bb9b6e4179f2e54d7816c38676812dde";
++    nds_io_set_deferred_cartridge_save(sonic_rom);
+     const bool sonic_direct_boot = sonic_rom && options.boot_mode == NdsBootMode::Direct;
+     bool audio_started = false;
+     // Sonic Rush boots directly into the publisher sequence. Charging the
+@@ -5124,7 +5178,6 @@
+             audio_started=false;audio_start_threshold=kAudioQueueFrames;audio_pace_floor=kAudioQueueFrames;
+             sonic_menu_paused=sonic_pause_wanted;
+         }
+-        if(sonic_menu_paused)SDL_Delay(10);
+         const uint64_t graphics_ticks_at_start = phase_upload_ticks + phase_draw_ticks + phase_swap_ticks;
+         const uint16_t title_wide_width = visible_screen_width();
+         const bool wide_canvas = title_wide_width > kScreenWidth;
+@@ -5150,7 +5203,9 @@
+         }
+         const uint64_t phase0 = SDL_GetPerformanceCounter();
+         SonicDisplayWaitPump display_pump(presentation);
+-        unsigned history_poll = 0;
++        // Cache-only presentation is safe during guest scanout fences.
++        nds_gpu2d_set_wait_pump(presentation.history_due_ns
++            ? SonicDisplayWaitPump::pump_while_working : nullptr, &display_pump);
+         const uint64_t now = scheduler_system_timestamp();
+         const uint64_t next_frame =
+             (now / kSystemCyclesPerFrame + 1u) * kSystemCyclesPerFrame;
+@@ -5158,9 +5213,10 @@
+                !(scheduler_cpu_terminal_halted(0) &&
+                  scheduler_cpu_terminal_halted(1))) {
+             scheduler_run_round();
+-            if (presentation.history_due_ns && (++history_poll & 7u) == 0)
++            if (presentation.history_due_ns)
+                 SonicDisplayWaitPump::pump_while_working(&display_pump);
+         }
++        nds_gpu2d_set_wait_pump(nullptr, nullptr);
+         const uint64_t emu_display_ticks = display_pump.elapsed;
+         phase_present_ticks += emu_display_ticks;
+         // A real DS power-off is an application lifecycle request, not a
+@@ -5330,7 +5386,28 @@
+         } else if (predict_switch) {
+             sonic_reset_lcd_prediction();
+         }
+-        sonic_present_trace_gameplay = view.player && !sonic_menu_paused;
++        if (sonic_present_trace_path) {
++            sonic_present_scene = scene;
++            sonic_present_guest_frame = shown_frames;
++            sonic_present_segment = sonic_classify_present(scene, sonic_menu_paused, view.player);
++        }
++        if (sonic_menu_paused) {
++            // Settings input and presentation have their own clock while
++            // ARM9 and ARM7 remain paused. Skip expired presentation slots.
++            const unsigned menu_rate = frame_rate >= 2 && !interpolation_active
++                ? 60u : kSonicDisplayRates[frame_rate];
++            const uint64_t interval = 1'000'000'000ull / menu_rate;
++            if (!menu_deadline_ns || menu_interval_ns != interval) {
++                menu_deadline_ns = ready_ns;
++                menu_interval_ns = interval;
++            } else {
++                menu_deadline_ns += interval;
++                if (ready_ns > menu_deadline_ns)
++                    menu_deadline_ns += (ready_ns - menu_deadline_ns) / interval * interval;
++            }
++        } else {
++            menu_deadline_ns = 0;
++        }
+ #if defined(NDS_HAVE_SDL3)
+         const bool high_refresh_display = frame_rate >= 2 && interpolation_active &&
+             !sonic_menu_paused && !turbo_active;
+@@ -5470,7 +5547,8 @@
+         }
+         if (present_this_frame) {
+             const PresentationTicks presentation_ticks = present_screens(
+-                presentation, view, wall_paced ? real_deadline_ns : 0, true,
++                presentation, view, sonic_menu_paused ? menu_deadline_ns :
++                    wall_paced ? real_deadline_ns : 0, true,
+                 top_pixels, top_width,
+                 bottom_pixels, bottom_width,
+                 runtime_ui,
+@@ -5495,8 +5573,8 @@
+             // Hold the DS frame budget even when audio has no backpressure.
+             // Service display slots while waiting for the next DS frame.
+             display_pump.wait_until(real_deadline_ns);
+-        } else if (!present_this_frame && wall_paced) {
+-            wait_for_presentation(real_deadline_ns);
++        } else if (!present_this_frame && (wall_paced || sonic_menu_paused)) {
++            wait_for_presentation(sonic_menu_paused ? menu_deadline_ns : real_deadline_ns);
+         }
+         // Keep the digest tied to guest frames, even when every other
+         // frame is skipped by the display. Never blend a paused menu frame.
+@@ -5701,6 +5779,7 @@
+             fps_start = counter;
+         }
+ 
++        nds_io_service_cartridge_save();
+         if (soak_frames && shown_frames >= soak_frames)
+             running = false;
+         if (selftest_menu && selftest_touch_up &&
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -2870,6 +2870,9 @@
+ // The guest-visible half of display capture: the VRAM write and the texture
+ // generation bump the 3D engine reads. Runs on the scheduler thread only, in
+ // ring order, so the sequence of writes is exactly the single-threaded one.
++void (*g_gpu2d_wait_pump)(void*) = nullptr;
++void* g_gpu2d_wait_context = nullptr;
++
+ void drain_pool(uint32_t cause);
+ 
+ void apply_staged_capture(LineJob& job) {
+@@ -2944,6 +2947,13 @@
+         g_fenced_lines[cause] += target - already;
+     }
+     const auto wait_start = std::chrono::steady_clock::now();
++    unsigned helped = 0;
++    uint64_t presentation_ns = 0;
++    const auto service_present = [&] {
++        const auto start = std::chrono::steady_clock::now();
++        g_gpu2d_wait_pump(g_gpu2d_wait_context);
++        presentation_ns += ns_since(start, std::chrono::steady_clock::now());
++    };
+     for (;;) {
+         uint64_t c = pool->claim.load(std::memory_order_acquire);
+         if (c >= target) break;
+@@ -2954,13 +2964,16 @@
+         render_line_job(pool->jobs[c % kJobSlots], g_inline_scratch);
+         ++g_fence_helped_lines;
+         pool->done.fetch_add(1, std::memory_order_acq_rel);
++        if (g_gpu2d_wait_pump && (++helped & 7u) == 0)
++            service_present();
+     }
+     while (pool->done.load(std::memory_order_acquire) < target) {
++        if (g_gpu2d_wait_pump) service_present();
+         std::unique_lock<std::mutex> lock(pool->m);
+         if (pool->done.load(std::memory_order_acquire) >= target) break;
+         pool->done_cv.wait_for(lock, std::chrono::microseconds(200));
+     }
+-    g_fence_wait_ns += ns_since(wait_start, std::chrono::steady_clock::now());
++    g_fence_wait_ns += ns_since(wait_start, std::chrono::steady_clock::now()) - presentation_ns;
+     nds_gpu2d_jobs_outstanding.store(0u, std::memory_order_relaxed);
+     apply_staged_range(target);
+     for (auto& sc : pool->scratch) merge_scratch(*sc);
+@@ -3149,6 +3162,11 @@
+ 
+ void nds_gpu2d_drain(uint32_t cause) { drain_pool(cause); }
+ 
++void nds_gpu2d_set_wait_pump(void (*pump)(void*), void* context) {
++    g_gpu2d_wait_pump = pump;
++    g_gpu2d_wait_context = context;
++}
++
+ void nds_gpu2d_set_threaded(bool enabled, unsigned workers) {
+     if (g_threaded_requested == enabled &&
+         g_worker_count == (workers ? workers : 1u))
+--- a/runner/src/gpu2d.h
++++ b/runner/src/gpu2d.h
+@@ -35,6 +35,8 @@
+ // Blocks until every outstanding line job has been rendered, executing
+ // unclaimed jobs on the calling (scheduler) thread rather than idling.
+ void nds_gpu2d_drain(uint32_t cause);
++// Scheduler-thread callback for servicing cached display frames during fences.
++void nds_gpu2d_set_wait_pump(void (*pump)(void*), void* context);
+ inline void nds_gpu2d_memory_fence(uint32_t cause) {
+     if (nds_gpu2d_jobs_outstanding.load(std::memory_order_relaxed) != 0u)
+         nds_gpu2d_drain(cause);

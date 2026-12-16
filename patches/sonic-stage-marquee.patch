@@ -1,0 +1,41 @@
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -2986,7 +2986,6 @@
+             }
+             if (stage_banner) {
+                 const int art_width = focus == 0 ? bottom_width : top_width;
+-                const SDL_FRect banner{0, 148, float(art_width), 32};
+                 const auto& banner_canvas = fit && single_canvas ? canvas : screen;
+                 const SDL_FRect plate{float(banner_canvas.x), float(banner_canvas.y + banner_canvas.h - 32),
+                                       float(banner_canvas.w), 32};
+@@ -2995,9 +2994,27 @@
+                 const SDL_FRect black{plate.x, plate.y + 2, plate.w, 28};
+                 SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+                 SDL_RenderFillRect(renderer, &black);
+-                const SDL_FRect text{plate.x + (plate.w - art_width) / 2, plate.y,
+-                                     float(art_width), 32};
+-                SDL_RenderTexture(renderer, art, &banner, &text);
++                if (fit && single_canvas && plate.w > kScreenWidth && art_width >= kScreenWidth) {
++                    // The native marquee already contains a complete scroll
++                    // period. Sample that period at native scale so the
++                    // wide margins never include the LCD's backing terrain.
++                    const float source_left = (art_width - kScreenWidth) / 2.0f;
++                    const float margin = (plate.w - kScreenWidth) / 2.0f;
++                    const auto draw_span = [&](float source_x, float destination_x, float width) {
++                        const SDL_FRect source{source_left + source_x, 148, width, 32};
++                        const SDL_FRect dest{plate.x + destination_x, plate.y, width, 32};
++                        SDL_RenderTexture(renderer, art, &source, &dest);
++                    };
++                    set_texture_scale_nearest(art);
++                    draw_span(kScreenWidth - margin, 0, margin);
++                    draw_span(0, margin, kScreenWidth);
++                    draw_span(0, margin + kScreenWidth, margin);
++                } else {
++                    const SDL_FRect banner{0, 148, float(art_width), 32};
++                    const SDL_FRect text{plate.x + (plate.w - art_width) / 2, plate.y,
++                                         float(art_width), 32};
++                    SDL_RenderTexture(renderer, art, &banner, &text);
++                }
+             }
+         }
+         if (view.panel_lcd >= 0 && (view.rings_panel || view.boss_panel)) {

@@ -1,0 +1,92 @@
+--- a/runner/src/gpu2d.h
++++ b/runner/src/gpu2d.h
+@@ -81,7 +81,7 @@
+ // single-window transition. The pointer is valid until the next frame.
+ const uint32_t* nds_gpu2d_sonic_camera_gap(int* height);
+ enum class NdsSonicPanorama : uint8_t {
+-    None, Fixed, Scene, Gameplay, Title, Options, MainMenu, CharacterArt, WorldMap, Panel, StageReady, Results, Special, SpecialTrack, Opening
++    None, Fixed, Scene, Gameplay, Title, Options, MainMenu, CharacterArt, WorldMap, Panel, StageReady, Results, Special, SpecialTrack, Opening, BossBattle
+ };
+ void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t visible_width, uint16_t hud_inset);
+ void nds_gpu2d_latch_sonic_stage_origin(int tile_x, int tile_y, int pixel_width, int pixel_height);
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -1409,8 +1409,9 @@
+     const auto obj_start = profiling() ? std::chrono::steady_clock::now()
+                                        : std::chrono::steady_clock::time_point{};
+     // A double-size OBJ starts at -15 during the moving Boost pulse.
+-    const bool gameplay = panorama == NdsSonicPanorama::Gameplay || !scene;
+-    const int boost_margin = wide && gameplay ? crop + hud_inset : -1;
++    const bool anchor_hud = panorama == NdsSonicPanorama::Gameplay ||
++                            panorama == NdsSonicPanorama::BossBattle || !scene;
++    const int boost_margin = wide && anchor_hud ? crop + hud_inset : -1;
+     if ((panorama == NdsSonicPanorama::Options && !options_front) ||
+         (panorama == NdsSonicPanorama::CharacterArt && y >= 149)) {
+         std::fill_n(obj, width, Pixel{});
+@@ -1449,6 +1450,7 @@
+         // Only panorama backgrounds with real coverage can sample outside
+         // the DS viewport. Fixed panels and portraits keep their own origin.
+         span[i] = panorama == NdsSonicPanorama::Scene ||
++                  panorama == NdsSonicPanorama::BossBattle ||
+                   panorama == NdsSonicPanorama::Gameplay ||
+                   panorama == NdsSonicPanorama::Special ||
+                   panorama == NdsSonicPanorama::SpecialTrack ||
+@@ -2394,7 +2396,8 @@
+     if (y == 0) {
+         auto plan = g_sonic_panorama;
+         if (plan.lcd_mask && plan.lcd_mask != 3u &&
+-            (plan.mode == NdsSonicPanorama::Gameplay || plan.mode == NdsSonicPanorama::Results))
++            (plan.mode == NdsSonicPanorama::Gameplay || plan.mode == NdsSonicPanorama::Results ||
++             plan.mode == NdsSonicPanorama::BossBattle))
+             plan.lcd_mask = engine_a_on_top ? 1u : 2u;
+         g_sonic_published_panorama[job.buffer] = plan;
+     }
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -2977,6 +2977,17 @@
+                                 ((x >= 106 && x <= 132) && row >= -12 && row <= 11);
+                         });
+                 }
++            } else if (fit) {
++                constexpr SDL_Rect crop{18, 84, 102, 44};
++                constexpr float width = crop.w * 0.75f;
++                constexpr float height = crop.h * 0.75f;
++                draw_hud(crop, {game.x + game.w - width - 4.0f, game.y + 4.0f, width, height},
++                    [pixels](uint32_t color, int, int y) {
++                        // The crop's last column is empty panel backing.
++                        // Sample it live so the matte follows fade and brightness.
++                        const auto backing = pixels[(crop.y + y) * kScreenWidth + crop.x + crop.w - 1];
++                        return color != (backing & 0x00ffffffu);
++                    });
+             } else {
+                 draw_hud({18, 81, 98, 47},
+                     {game.x + game.w - 77.0f, game.y + 4.0f, 73.5f, 35.25f},
+@@ -5232,10 +5243,14 @@
+             runtime_menu_open(), published_lcd, ready_ns, scene, scene_work);
+         if (continuous_camera.active()) view.pan_gameplay = false;
+         nds_gpu2d_set_menu_foreground(view.foreground_layers());
+-        if (!presentation.separate && !presentation.gl_top && g_sonic_pc.screen_mode &&
++        const bool show_panel = !presentation.separate && !presentation.gl_top && g_sonic_pc.screen_mode &&
+             (view.focus < 0 || view.player || view.boss_panel || view.special_stage_play) &&
+             !runtime_menu_open() && !sonic_menu_paused &&
+-            !(bus_debug_read8(9, 0x022c4ef0u) & 1u)) {
++            !(bus_debug_read8(9, 0x022c4ef0u) & 1u);
++        if (show_panel && view.boss_panel && title_wide_width > kScreenWidth && view.focus >= 0) {
++            // The published main engine owns the fight and Engine B owns its status.
++            view.panel_lcd = 1 - view.focus;
++        } else if (show_panel) {
+             for (int lcd = 0; lcd < 2; ++lcd) {
+                 const auto* pixels = nds_gpu2d_framebuffer(lcd);
+                 const bool rings = view.special_stage_play && sonic_rings_panel(pixels);
+@@ -5292,8 +5307,9 @@
+                 panorama = Panorama::Gameplay;
+             else if (view.special_stage_play)
+                 panorama = Panorama::SpecialTrack;
+-            else if (view.boss_panel || scene == SonicScene::BossTransition ||
+-                     scene == SonicScene::BossVictory) {
++            else if (view.boss_panel)
++                panorama = Panorama::BossBattle;
++            else if (scene == SonicScene::BossTransition || scene == SonicScene::BossVictory) {
+                 panorama = Panorama::Scene;
+                 // The model crosses between LCD cameras during this sequence.
+                 // Publish both views so either selected camera has a wide frame.

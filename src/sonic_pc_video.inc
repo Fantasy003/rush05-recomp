@@ -195,7 +195,7 @@ class SonicContinuousCamera {
     uint32_t saved_separation_x_ = 0;
     uint32_t saved_separation_y_ = 0;
     uint16_t saved_lcd_ = 0;
-    int fov_percent_ = 100;
+    static inline int fov_percent_ = 100;
     static inline bool center_enabled_ = false;
     static inline bool wider_view_ = false;
     static inline uint16_t render_width_ = 256;
@@ -277,24 +277,38 @@ class SonicContinuousCamera {
             write(work, initial_scan);
     }
 
-    void apply_fov(int percent, uint16_t output_width = 256) {
-        const bool changed = percent != fov_percent_ || output_width != render_width_;
-        if (!changed && (native_camera_phase_ || !wider_view_)) return;
-        // Wide acts use the game's zoomed tile streamer with a wider horizontal
-        // extent. Preserving the same scale ratio in both axes keeps shapes
-        // proportional after the widescreen viewport is mapped to host pixels.
-        // Keep the largest world span inside the stage's 512-pixel tile maps.
+    static void update_render_scales(int percent, uint16_t output_width) {
         const int zoom = std::min(percent, 51200 / output_width);
-        for (size_t i = 0; i < native_scales_.size(); ++i) {
-            const uint16_t current = halfword(scale_fields[i]);
-            if (!wider_view_ || current != applied_scales_[i]) native_scales_[i] = current;
-            const int width_factor = i % 2 == 0 ? output_width : 256;
-            applied_scales_[i] = static_cast<uint16_t>(
-                (native_scales_[i] * zoom * width_factor + 12800) / 25600);
-            write_scale(i, applied_scales_[i]);
+        for (size_t horizontal = 0; horizontal < native_scales_.size(); horizontal += 2) {
+            const auto native_x = native_scales_[horizontal];
+            const auto native_y = native_scales_[horizontal + 1];
+            const auto x = (int64_t{native_x} * zoom * output_width + 12800) / 25600;
+            if (output_width > 256 && x > 512) {
+                // Use the same zoom cap on both axes when a native camera
+                // script already widened the view before the PC expansion.
+                const int64_t divisor = int64_t{native_x} * output_width;
+                applied_scales_[horizontal] = 512;
+                applied_scales_[horizontal + 1] = static_cast<uint16_t>(
+                    (int64_t{native_y} * 512 * 256 + divisor / 2) / divisor);
+            } else {
+                applied_scales_[horizontal] = static_cast<uint16_t>(x);
+                applied_scales_[horizontal + 1] = static_cast<uint16_t>(
+                    (int64_t{native_y} * zoom + 50) / 100);
+            }
         }
         nds_gpu3d_set_guest_wide_projection(output_width > 256);
         nds_gpu3d_set_stage_view_scale(applied_scales_[0], applied_scales_[1]);
+    }
+
+    void apply_fov(int percent, uint16_t output_width = 256) {
+        const bool changed = percent != fov_percent_ || output_width != render_width_;
+        if (!changed && (native_camera_phase_ || !wider_view_)) return;
+        for (size_t i = 0; i < native_scales_.size(); ++i) {
+            const uint16_t current = halfword(scale_fields[i]);
+            if (!wider_view_ || current != applied_scales_[i]) native_scales_[i] = current;
+        }
+        update_render_scales(percent, output_width);
+        for (size_t i = 0; i < scale_fields.size(); ++i) write_scale(i, applied_scales_[i]);
         if (changed) {
             render_origin_valid_ = false;
             refresh_object_loader(true, true);
@@ -305,6 +319,7 @@ class SonicContinuousCamera {
     }
 
     void reset() {
+        nds_gpu2d_clear_sonic_stage_origin();
         nds_gpu3d_set_stage_view_scale(256u, 256u);
         if (render_width_ > 256) nds_gpu3d_set_guest_wide_projection(false);
         render_width_ = 256;
@@ -453,6 +468,15 @@ public:
         if ((!center_enabled_ && !wider_view_) || !independent_stage_view()) return;
         const uint32_t player = sonic_arm9_word(0x0236ac60u);
         const bool valid_player = player >= 0x02000000u && player <= 0x023fffe8u && !(player & 3u);
+        if (native_camera_phase_ && render_width_ > 256) {
+            const auto previous_scales = native_scales_;
+            for (size_t i = 0; i < scale_fields.size(); ++i)
+                native_scales_[i] = halfword(scale_fields[i]);
+            if (native_scales_ != previous_scales) {
+                update_render_scales(fov_percent_, render_width_);
+                refresh_object_loader(true, true);
+            }
+        }
         for (size_t i = 0; i < origin_fields.size(); ++i) {
             native_origins_[i] = sonic_arm9_word(origin_fields[i]);
             render_origins_[i] = native_origins_[i];
@@ -482,11 +506,12 @@ public:
         native_camera_phase_ = false;
         render_origin_valid_ = true;
         const uint32_t scroll = sonic_arm9_word(camera + 0x18u);
-        const auto world_tile = [](uint32_t origin, uint16_t offset) {
-            return ((static_cast<int32_t>(origin) >> 8) + static_cast<int16_t>(offset)) >> 3;
+        const auto world_position = [](uint32_t origin, uint16_t offset) {
+            return static_cast<int32_t>(origin) + static_cast<int16_t>(offset) * 256;
         };
-        nds_gpu2d_latch_sonic_stage_origin(world_tile(render_origins_[0], scroll),
-                                         world_tile(render_origins_[1], scroll >> 16));
+        nds_gpu2d_latch_sonic_stage_origin(world_position(render_origins_[0], scroll),
+                                         world_position(render_origins_[1], scroll >> 16),
+                                         halfword(scale_fields[0]), halfword(scale_fields[1]));
     }
 
     static void restore_render_origin() {
@@ -502,6 +527,27 @@ public:
             write(origin_fields[i], render_origins_[i]);
         }
         native_camera_phase_ = false;
+    }
+
+    static uint32_t room_camera_value(uint32_t base, unsigned field, uint32_t value) {
+        if (!wider_view_ || !render_origin_valid_ || native_camera_phase_ ||
+            !independent_stage_view() || (base != camera && base != secondary))
+            return value;
+        const unsigned axis = field == 8u || field == 0x20u ? 1u : 0u;
+        const size_t index = (base == camera ? 0u : 2u) + axis;
+        if (field == 0x1eu || field == 0x20u) return native_scales_[index];
+        if (!center_enabled_) return native_origins_[index];
+
+        // Center the authored viewport within the same room bounds used by
+        // the centered host view. Only the room's camera checks read this.
+        const uint32_t player = sonic_arm9_word(0x0236ac60u);
+        if (player < 0x02000000u || player > 0x023fffe8u || (player & 3u))
+            return native_origins_[index];
+        const int64_t target = static_cast<int32_t>(sonic_arm9_word(player + 0x10u + 4u * axis));
+        const int64_t low = static_cast<int32_t>(sonic_arm9_word(base + 0x4cu + 4u * axis));
+        const int64_t high = static_cast<int32_t>(sonic_arm9_word(base + 0x54u + 4u * axis));
+        const int64_t extent = int64_t{native_scales_[index]} * lcd_extent[axis];
+        return static_cast<uint32_t>(std::clamp(target - extent / 2, low, std::max(low, high - extent)));
     }
 
     void restore() {
@@ -795,9 +841,10 @@ SonicFrameView sonic_frame_view(bool separate, bool menu_open, int main_lcd,
     const bool boss_results = scene == SonicScene::Results &&
         bus_debug_read8(9, 0x022c457du) == 2;
     // Engine A draws the regular-act start prompt and results on its routed LCD.
-    const bool focus_scene = single_screen || player || boss_results;
+    const int focus = single_screen ? main_lcd :
+        sonic_pc_focus_screen(g_sonic_pc.screen_mode != 0, (player || boss_results) && !force_dual, main_lcd);
     return {
-        sonic_pc_focus_screen(g_sonic_pc.screen_mode != 0, focus_scene && !force_dual, main_lcd),
+        focus,
         player,
         scene == SonicScene::BossTransition || (selected && !menu_open),
         false,
@@ -897,9 +944,9 @@ bool sonic_apply_pc_video(FrontendPresentation& p, NdsFrontendOptions& options,
             const SDL_DisplayID display = p.separate ? SDL_GetDisplayForWindow(window) : 0;
 #endif
 #if defined(NDS_HAVE_SDL3)
-            const float aspect = !p.separate && g_sonic_pc.screen_mode
+            const float aspect = !p.separate && g_sonic_pc.screen_mode && !g_sonic_pc.resolution
                 ? static_cast<float>(width) / height : 0.0f;
-            SDL_SetWindowAspectRatio(window, aspect, aspect);
+            if (!SDL_SetWindowAspectRatio(window, aspect, aspect)) return false;
 #endif
             if (!SDL_SetWindowBordered(window, true) ||
                 !SDL_SetWindowSize(window, width, height)) return false;
@@ -938,7 +985,8 @@ bool sonic_apply_internal_resolution(int preset, int previous, FrontendPresentat
     auto height = [](int index) -> uint16_t {
         return index ? kSonicRasterHeights[index] : 0;
     };
-    if (!preset) {
+    if (!preset && (nds_gpu3d_renderer_policy() != NdsGpu3dRendererPolicy::Compute ||
+                    !nds_compute_host_active())) {
         nds_compute_host_stop();
         return nds_gpu3d_set_pc_raster_height(0);
     }

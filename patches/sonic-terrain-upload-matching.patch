@@ -1,0 +1,103 @@
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -2237,17 +2237,41 @@
+     }
+     int samples = 0;
+     std::array<int, std::tuple_size_v<SonicTerrainUploads>> scores{};
+-    for (int y : kSonicProbeY) {
+-        if (y >= rows) break;
+-        for (int x : kSonicProbeX) {
+-            if (x < margin || x >= columns - margin) continue;
+-            const int index = y * SonicStageTerrain::dma_tiles + x;
+-            const uint16_t live = bg_view16(vram, 0, layer.map_base + index * 2u);
+-            ++samples;
+-            for (size_t i = 0; i < uploads.size(); ++i) {
+-                const auto& upload = uploads[i];
+-                if (upload.columns && upload.rows)
+-                    scores[i] += live == layer.tile(x + upload.dx, y + upload.dy);
++    const auto available = [](const SonicTerrainUpload& upload) {
++        return upload.columns > 0 && upload.rows > 0;
++    };
++    const auto score_tile = [&](int x, int y, uint16_t live) {
++        ++samples;
++        for (size_t i = 0; i < uploads.size(); ++i) {
++            const auto& upload = uploads[i];
++            if (available(upload))
++                scores[i] += live == layer.tile(x + upload.dx, y + upload.dy);
++        }
++    };
++    if (layer.frame_pa && std::any_of(uploads.begin() + 1, uploads.end(), available)) {
++        // The fast probes can all land on repeated sky or trunk tiles.
++        // When a streamed upload may be late, use the frozen tile indices
++        // across the whole common window to distinguish the actual origin.
++        // Every candidate is compared over the same valid authored cells.
++        int left = 0, top = 0;
++        for (const auto& upload : uploads) {
++            if (!available(upload)) continue;
++            left = std::max(left, layer.map_left - upload.dx);
++            top = std::max(top, layer.map_top - upload.dy);
++            columns = std::min(columns, layer.map_right - upload.dx);
++            rows = std::min(rows, layer.map_bottom - upload.dy);
++        }
++        for (int y = top; y < rows; ++y) {
++            for (int x = left; x < columns; ++x)
++                score_tile(x, y, layer.frame_vram[y * SonicStageTerrain::dma_tiles + x]);
++        }
++    } else {
++        for (int y : kSonicProbeY) {
++            if (y >= rows) break;
++            for (int x : kSonicProbeX) {
++                if (x < margin || x >= columns - margin) continue;
++                const int index = y * SonicStageTerrain::dma_tiles + x;
++                score_tile(x, y, bg_view16(vram, 0, layer.map_base + index * 2u));
+             }
+         }
+     }
+--- a/runner/tests/gpu2d_window_test.cpp
++++ b/runner/tests/gpu2d_window_test.cpp
+@@ -1090,6 +1090,38 @@
+     return true;
+ }
+ 
++bool test_sonic_wide_upload_aligns_when_sparse_probes_repeat() {
++    SonicStageTerrain::Layer layer{};
++    constexpr int stride = SonicStageTerrain::dma_tiles;
++    constexpr int columns = 58, rows = 44;
++    // A narrow strip on the left has distinct artwork. Every old interior
++    // probe lands on the same blank tile at both camera origins.
++    for (int y = 0; y < rows + 2; ++y)
++        for (int x = -1; x < 6; ++x)
++            layer.entries[(y + SonicStageTerrain::before_y) * SonicStageTerrain::columns +
++                          x + SonicStageTerrain::before_x] = 1 + y * 8 + x + 1;
++    const SonicTerrainUploads uploads{{{0, 0, columns, rows},
++                                       {-1, 2, columns, rows}, {}}};
++    std::array<uint8_t, 0x4000> map{};
++    NdsVramRendererView view{};
++    view.bg[0] = map.data();
++    for (int y = 0; y < rows; ++y) {
++        for (int x = 0; x < columns; ++x) {
++            const int index = y * stride + x;
++            const uint16_t entry = layer.tile(x - 1, y + 2);
++            layer.frame_vram[index] = entry;
++            map[index * 2] = static_cast<uint8_t>(entry);
++            map[index * 2 + 1] = static_cast<uint8_t>(entry >> 8);
++        }
++    }
++    constexpr int live_edit = 3 * stride + 3;
++    layer.frame_vram[live_edit] = 0x0355;
++    layer.frame_pa = 511;
++    align_sonic_terrain_plane(layer, view, uploads, 9);
++    return layer.matches_vram && layer.origin_offset_x == -1 && layer.origin_offset_y == 2 &&
++           layer.frame_vram[live_edit] == 0x0355;
++}
++
+ bool test_sonic_wide_stage_frame_with_late_affine_registers() {
+     std::array<uint8_t, 0x4000> map{}, characters{};
+     std::array<uint8_t, 0x400> palette{};
+@@ -1232,5 +1264,6 @@
+     if (!test_sonic_wide_known_map_preserves_live_tiles_and_bounds()) return 22;
+     if (!test_sonic_wide_affine_obj_samples_fractional_columns()) return 23;
+     if (!test_sonic_wide_stage_frame_with_late_affine_registers()) return 25;
++    if (!test_sonic_wide_upload_aligns_when_sparse_probes_repeat()) return 26;
+     return 0;
+ }

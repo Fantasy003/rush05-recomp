@@ -1,0 +1,202 @@
+--- a/runner/vendor/melonds/GPU3D_Compute.cpp
++++ b/runner/vendor/melonds/GPU3D_Compute.cpp
+@@ -27,6 +27,12 @@
+ 
+ namespace melonDS
+ {
++
++// The 2160p widescreen raster can use about 600 MB per tile buffer.
++static bool compact_wide_tiles(int renderWidth, int rasterHeight)
++{
++    return renderWidth > 256 && rasterHeight >= 2160;
++}
+ 
+ ComputeRenderer::ComputeRenderer(GLCompositor&& compositor)
+     : Renderer3D(true), Texcache(TexcacheOpenGLLoader()), CurGLCompositor(std::move(compositor))
+@@ -55,6 +61,8 @@
+     shaderSource += std::to_string(RasterHeight);
+     shaderSource += "\n#define NativeWidth ";
+     shaderSource += std::to_string(RenderWidth);
++    if (compact_wide_tiles(RenderWidth, RasterHeight))
++        shaderSource += "\n#define CompactWideTiles";
+     shaderSource += "\n#define MaxWorkTiles ";
+     shaderSource += std::to_string(MaxWorkTiles);
+ 
+@@ -340,7 +348,9 @@
+     for (int i = 0; i < tilememoryLayer_Num; i++)
+     {
+         glBindBuffer(GL_SHADER_STORAGE_BUFFER, TileMemory[i]);
+-        glBufferData(GL_SHADER_STORAGE_BUFFER, 4*TileSize*TileSize*MaxWorkTiles, nullptr, GL_DYNAMIC_DRAW);
++        const auto bytes = i == tilememoryLayer_Attr && compact_wide_tiles(RenderWidth, RasterHeight)
++            ? 0 : 4 * TileSize * TileSize * MaxWorkTiles;
++        glBufferData(GL_SHADER_STORAGE_BUFFER, bytes, nullptr, GL_DYNAMIC_DRAW);
+     }
+ 
+     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FinalTileMemory);
+@@ -1014,7 +1024,9 @@
+ 
+         glActiveTexture(GL_TEXTURE0);
+ 
+-        for (int i = 0; i < tilememoryLayer_Num; i++)
++        const int tileBufferCount = compact_wide_tiles(RenderWidth, RasterHeight)
++            ? tilememoryLayer_Attr : tilememoryLayer_Num;
++        for (int i = 0; i < tileBufferCount; i++)
+             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2+i, TileMemory[i]);
+ 
+         // rasterise
+--- a/runner/vendor/melonds/GPU3D_Compute_shaders.h
++++ b/runner/vendor/melonds/GPU3D_Compute_shaders.h
+@@ -320,10 +320,28 @@
+ {
+     uint DepthTiles[];
+ };
++#ifdef CompactWideTiles
++// DS tile colors use six bits per RGB channel and five bits for alpha.
++const uint TileColorMask = 0x1F3F3F3FU;
++
++// The remaining nine bits hold the four edge flags and five coverage bits.
++uint PackTileColor(uint color, uint attr)
++{
++    return color | ((attr & 0x0003U) << 6) | ((attr & 0x000CU) << 12)
++                 | ((attr & 0x0300U) << 14) | ((attr & 0x1C00U) << 19);
++}
++
++uint UnpackTileAttr(uint packedColor)
++{
++    return ((packedColor >> 6) & 0x0003U) | ((packedColor >> 12) & 0x000CU)
++         | ((packedColor >> 14) & 0x0300U) | ((packedColor >> 19) & 0x1C00U);
++}
++#else
+ layout (std430, binding = 4) buffer AttrTileBuffer
+ {
+     uint AttrTiles[];
+ };
++#endif
+ 
+ )"};
+ 
+@@ -1241,9 +1259,12 @@
+             if (a > AlphaRef)
+             {
+                 color = r | (g << 8) | (b << 16) | (a << 24);
+-
+                 DepthTiles[tileOffset] = z;
++#ifdef CompactWideTiles
++                color = PackTileColor(color, attr);
++#else
+                 AttrTiles[tileOffset] = attr;
++#endif
+             }
+ #else
+             color = 0xFFFFFFFF; // doesn't really matter as long as it's not 0
+@@ -1321,6 +1342,10 @@
+ 
+             uint pixelindex = tileInnerOffset + workIdx * TileSize * TileSize;
+             uint tileColor = ColorTiles[pixelindex];
++#ifdef CompactWideTiles
++            uint packedColor = tileColor;
++            tileColor &= TileColorMask;
++#endif
+             workIdx++;
+ 
+             uint polygonIdx = fineIdx + (coarseBit + coarseOffset) * 32;
+@@ -1336,7 +1361,11 @@
+                 bool equalDepthTest = (polygonAttr & (1U << 14)) != 0U;
+ 
+                 uint tileDepth = DepthTiles[pixelindex];
++#ifdef CompactWideTiles
++                uint tileAttr = UnpackTileAttr(packedColor);
++#else
+                 uint tileAttr = AttrTiles[pixelindex];
++#endif
+ 
+                 uint dstattr = attr.x;
+ 
+@@ -1463,6 +1492,10 @@
+ 
+     uint coarseMaskLo = BinningMaskAndOffset[BinningCoarseMaskStart + linearTile*CoarseBinStride + 0];
+     uint coarseMaskHi = BinningMaskAndOffset[BinningCoarseMaskStart + linearTile*CoarseBinStride + 1];
++#ifdef CompactWideTiles
++    if ((coarseMaskLo | coarseMaskHi) == 0U)
++        return;
++#endif
+ 
+     uvec2 color = uvec2(ClearColor, 0U);
+     uvec2 depth = uvec2(ClearDepth, 0U);
+@@ -1485,7 +1518,8 @@
+ )";
+ 
+ const std::string FinalPass =
+-    ResultBuffer + R"(
++    ResultBuffer +
++    BinningBuffer + R"(
+ 
+ layout (local_size_x = 32) in;
+ 
+@@ -1535,6 +1569,17 @@
+         : (finalColorRB | (finalColorGA << 8));
+ }
+ 
++bool TileHasPolygons(ivec2 pixel)
++{
++#ifdef CompactWideTiles
++    ivec2 tile = pixel / TileSize;
++    int mask = BinningCoarseMaskStart + (tile.x + tile.y * TilesPerLine) * CoarseBinStride;
++    return (BinningMaskAndOffset[mask] | BinningMaskAndOffset[mask + 1]) != 0U;
++#else
++    return true;
++#endif
++}
++
+ void main()
+ {
+     int srcX = int(gl_GlobalInvocationID.x);
+@@ -1542,9 +1587,18 @@
+         return;
+     int resultOffset = int(srcX) + int(gl_GlobalInvocationID.y) * ScreenWidth;
+ 
+-    uvec2 color = uvec2(ResultValue[resultOffset+ResultColorStart], ResultValue[resultOffset+FramebufferStride+ResultColorStart]);
+-    uvec2 depth = uvec2(ResultValue[resultOffset+ResultDepthStart], ResultValue[resultOffset+FramebufferStride+ResultDepthStart]);
+-    uvec2 attr = uvec2(ResultValue[resultOffset+ResultAttrStart], ResultValue[resultOffset+FramebufferStride+ResultAttrStart]);
++    // Depth blending leaves empty tiles untouched. Reconstruct their exact
++    // clear values here, including the clear polygon ID and fog attributes.
++    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
++    uvec2 color = uvec2(ClearColor, 0U);
++    uvec2 depth = uvec2(ClearDepth, 0U);
++    uvec2 attr = uvec2(ClearAttr, 0U);
++    if (TileHasPolygons(pixel))
++    {
++        color = uvec2(ResultValue[resultOffset+ResultColorStart], ResultValue[resultOffset+FramebufferStride+ResultColorStart]);
++        depth = uvec2(ResultValue[resultOffset+ResultDepthStart], ResultValue[resultOffset+FramebufferStride+ResultDepthStart]);
++        attr = uvec2(ResultValue[resultOffset+ResultAttrStart], ResultValue[resultOffset+FramebufferStride+ResultAttrStart]);
++    }
+ 
+ #ifdef EdgeMarking
+     if ((attr.x & 0xFU) != 0U)
+@@ -1552,22 +1606,22 @@
+         uvec4 otherAttr = uvec4(ClearAttr);
+         uvec4 otherDepth = uvec4(ClearDepth);
+ 
+-        if (srcX > 0U)
++        if (srcX > 0U && (pixel.x % TileSize != 0 || TileHasPolygons(pixel + ivec2(-1, 0))))
+         {
+             otherAttr.x = ResultValue[resultOffset-1+ResultAttrStart];
+             otherDepth.x = ResultValue[resultOffset-1+ResultDepthStart];
+         }
+-        if (srcX < RasterWidth-1)
++        if (srcX < RasterWidth-1 && (pixel.x % TileSize != TileSize - 1 || TileHasPolygons(pixel + ivec2(1, 0))))
+         {
+             otherAttr.y = ResultValue[resultOffset+1+ResultAttrStart];
+             otherDepth.y = ResultValue[resultOffset+1+ResultDepthStart];
+         }
+-        if (gl_GlobalInvocationID.y > 0U)
++        if (gl_GlobalInvocationID.y > 0U && (pixel.y % TileSize != 0 || TileHasPolygons(pixel + ivec2(0, -1))))
+         {
+             otherAttr.z = ResultValue[resultOffset-ScreenWidth+ResultAttrStart];
+             otherDepth.z = ResultValue[resultOffset-ScreenWidth+ResultDepthStart];
+         }
+-        if (gl_GlobalInvocationID.y < RasterHeight-1)
++        if (gl_GlobalInvocationID.y < RasterHeight-1 && (pixel.y % TileSize != TileSize - 1 || TileHasPolygons(pixel + ivec2(0, 1))))
+         {
+             otherAttr.w = ResultValue[resultOffset+ScreenWidth+ResultAttrStart];
+             otherDepth.w = ResultValue[resultOffset+ScreenWidth+ResultDepthStart];

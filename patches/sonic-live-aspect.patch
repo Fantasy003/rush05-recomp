@@ -1,0 +1,227 @@
+--- a/runner/vendor/melonds/GPU3D.h
++++ b/runner/vendor/melonds/GPU3D.h
+@@ -128,6 +128,11 @@
+     [[nodiscard]] Renderer3D& GetCurrentRenderer() noexcept { return *CurrentRenderer; }
+     [[nodiscard]] const Renderer3D& GetCurrentRenderer() const noexcept { return *CurrentRenderer; }
+     void SetCurrentRenderer(std::unique_ptr<Renderer3D>&& renderer) noexcept;
++    void SetCurrentRenderer(std::unique_ptr<Renderer3D>&& renderer, u32 width) noexcept
++    {
++        RenderWidth = width;
++        SetCurrentRenderer(std::move(renderer));
++    }
+
+     u8 Read8(u32 addr) noexcept;
+     u16 Read16(u32 addr) noexcept;
+--- a/runner/src/gpu3d.cpp
++++ b/runner/src/gpu3d.cpp
+@@ -784,12 +784,11 @@
+ #endif
+ }
+
+-bool nds_gpu3d_use_compute_renderer() {
++static bool use_compute_renderer_width(uint32_t render_width) {
+ #if defined(NDS_HAVE_COMPUTE_RENDERER)
+     g_compute_shader_setup_failed = false;
+     g_compute_runtime_failed = false;
+     clear_compute_gl_errors();
+-    const uint32_t render_width = g_nds.GPU.GPU3D.GetRenderWidth();
+     if (render_width < 256u || render_width > kComputeMaxWidth ||
+         (render_width % 64u) != 0u) {
+         std::fprintf(stderr,
+@@ -854,7 +853,7 @@
+     std::fprintf(stderr, "[gpu3d] compute shaders ready          \n");
+     std::fprintf(stderr, "[gpu3d] compute readback overlap: %s\n",
+                  compute_readback_overlap() ? "on" : "off");
+-    g_nds.GPU.GPU3D.SetCurrentRenderer(std::move(renderer));
++    g_nds.GPU.GPU3D.SetCurrentRenderer(std::move(renderer), render_width);
+     if (g_pc_raster_height > 192) {
+         auto& gpu = g_nds.GPU.GPU3D;
+         gpu.GetCurrentRenderer().Reset(g_nds.GPU);
+@@ -866,6 +865,37 @@
+     g_compute_rendered_frame = false;
+     g_compute_readback_pending = false;
+     g_compute_frame_ready = false;
++    return true;
++#else
++    return false;
++#endif
++}
++
++bool nds_gpu3d_use_compute_renderer() {
++    return use_compute_renderer_width(g_nds.GPU.GPU3D.GetRenderWidth());
++}
++
++bool nds_gpu3d_resize_output(uint16_t width) {
++    auto& gpu = g_nds.GPU.GPU3D;
++    if (width == gpu.GetRenderWidth()) return true;
++    if (width < 256u || width > 448u || width % 64u != 0u) return false;
++    if (auto* soft = dynamic_cast<melonDS::SoftRenderer*>(&gpu.GetCurrentRenderer())) {
++        const bool threaded = soft->IsThreaded();
++        soft->SetThreaded(false, g_nds.GPU);
++        gpu.SetRenderWidth(width);
++        gpu.RenderFrameIdentical = false;
++        soft->SetThreaded(threaded, g_nds.GPU);
++        return true;
++    }
++#if defined(NDS_HAVE_COMPUTE_RENDERER)
++    if (g_compute_runtime_failed || !nds_compute_host_make_current()) return false;
++    if (g_compute_readback_pending) compute_finish_readback();
++    if (g_compute_runtime_failed) return false;
++    glFinish();
++    // Build the new raster and its shaders before publishing the width.
++    // The previous renderer is still installed if allocation or compilation fails.
++    if (!use_compute_renderer_width(width)) return false;
++    gpu.RenderFrameIdentical = false;
+     return true;
+ #else
+     return false;
+--- a/runner/src/gpu3d.h
++++ b/runner/src/gpu3d.h
+@@ -147,6 +147,8 @@
+ // returns the centered 256-pixel hardware viewport for the faithful 2D
+ // compositor; wide_line exposes the complete enhanced surface.
+ bool nds_gpu3d_set_output_width(uint16_t width);
++// Frontend-only. Drain the 2D scanout before resizing the live raster.
++bool nds_gpu3d_resize_output(uint16_t width);
+ uint16_t nds_gpu3d_output_width();
+ // Asserted every frame by the title-patch layer (title_patches.cpp) once it
+ // has verified its guest-side wide-frustum words are resident. While set, the
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -2889,7 +2889,7 @@
+         if (view.stage_ready_art) {
+             const auto& screen = focus == 0 ? top_rect : bottom_rect;
+             auto* art = presentation.textures[1 - focus];
+-            const auto labels = sonic_stage_ready_labels(nds_gpu2d_framebuffer(1 - focus));
++            const auto& labels = sonic_stage_ready_labels(nds_gpu2d_framebuffer(1 - focus));
+             if (!presentation.focus_panel) {
+                 presentation.focus_panel = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+                     SDL_TEXTUREACCESS_STREAMING, 240, 126);
+@@ -2898,7 +2898,7 @@
+             // a transparent pixel on every side of it in the shared texture.
+             constexpr int pitch = kSonicStageLabelsWidth + 2;
+             constexpr int rows = kSonicStageLabelsHeight + 2;
+-            std::array<uint32_t, pitch * rows> padded{};
++            static thread_local std::array<uint32_t, pitch * rows> padded{};
+             for (int y = 0; y < kSonicStageLabelsHeight; ++y) {
+                 std::copy_n(labels.data() + y * kSonicStageLabelsWidth, kSonicStageLabelsWidth,
+                             padded.data() + (y + 1) * pitch + 1);
+@@ -3199,6 +3199,8 @@
+     const auto sonic_settings_path=sonic_pc_settings_path(options.runtime_settings_path);
+     sonic_pc_load(sonic_settings_path);
+     g_sonic_active_aspect_mode = g_sonic_pc.aspect_mode;
++    if (g_sonic_active_aspect_mode != 0 && !g_sonic_pc.dual_monitors)
++        g_sonic_pc.screen_mode = 1;
+     options.screen_layout=NdsScreenLayout::Stacked;
+     options.fullscreen=NdsFullscreenMode::Off;
+     // Mouse touch remains available; reserve Tab for the existing virtual stylus.
+@@ -3252,13 +3254,18 @@
+         static_cast<unsigned>(options.supersampling),
+         static_cast<unsigned>(options.antialiasing),
+         static_cast<unsigned>(options.internal_resolution));
+-    const uint16_t configured_width = !presentation.separate && !presentation.gl_top
+-        ? kSonicAspectWidths[g_sonic_active_aspect_mode] : kScreenWidth;
+-    // The compute compositor's native scanlines are allocated in 64-pixel
+-    // blocks. Render a small overscan for 16:9, then crop to the exact view.
+-    const uint16_t wide_raster_width = (configured_width + 63u) & ~63u;
+-    const uint16_t output_width = std::max(wide_raster_width, static_cast<uint16_t>(std::max(
+-        presentation.screen_widths[0], presentation.screen_widths[1])));
++    const auto visible_screen_width = [&]() -> uint16_t {
++        return g_sonic_pc.screen_mode && !presentation.separate && !presentation.gl_top
++            ? kSonicAspectWidths[g_sonic_active_aspect_mode] : kScreenWidth;
++    };
++    const auto raster_width = [&]() -> uint16_t {
++        // Round the host raster to a compute workgroup boundary. The LCD
++        // compositor crops this padding to the selected aspect.
++        const int width = std::max({int(visible_screen_width()),
++           presentation.screen_widths[0], presentation.screen_widths[1]});
++        return (width + 63u) & ~63u;
++    };
++    const uint16_t output_width = raster_width();
+     if (!nds_gpu3d_set_output_width(output_width)) {
+         std::fprintf(stderr,
+                      "[sdl] adaptive 3D width %u is unavailable\n",
+@@ -3509,7 +3516,25 @@
+     runtime_menu_state.running=&running;
+     runtime_menu_state.settings_path=sonic_settings_path;
+     runtime_menu_state.apply_display = [&](const SonicPcPreferences& previous) {
+-        return sonic_apply_pc_video(presentation, options, &previous);
++        const int old_aspect = g_sonic_active_aspect_mode;
++        if (g_sonic_pc.aspect_mode != old_aspect &&
++            (presentation.separate || presentation.gl_top)) return false;
++        g_sonic_active_aspect_mode = g_sonic_pc.aspect_mode;
++        if (!sonic_apply_pc_video(presentation, options, &previous)) {
++            g_sonic_active_aspect_mode = old_aspect;
++            return false;
++        }
++        const auto width = raster_width();
++        if (width == nds_gpu3d_output_width()) return true;
++        // Complete queued scanlines before changing their source row stride.
++        (void)nds_gpu2d_framebuffer(0);
++        if (!nds_gpu3d_resize_output(width)) {
++            g_sonic_active_aspect_mode = old_aspect;
++            return false;
++        }
++        nds_gpu2d_set_sonic_panorama(NdsSonicPanorama::None, 0, kScreenWidth, 0);
++        sonic_reset_history(presentation);
++        return true;
+     };
+     runtime_menu_state.apply_internal_resolution = [&](int preset, int) {
+         if (hd_textures) preset = std::max(preset, kSonic720pPreset);
+@@ -5090,7 +5115,7 @@
+         }
+         if(sonic_menu_paused)SDL_Delay(10);
+         const uint64_t graphics_ticks_at_start = phase_upload_ticks + phase_draw_ticks + phase_swap_ticks;
+-        const uint16_t title_wide_width = g_sonic_pc.screen_mode ? configured_width : kScreenWidth;
++        const uint16_t title_wide_width = visible_screen_width();
+         const bool wide_canvas = title_wide_width > kScreenWidth;
+         const int frame_rate = g_sonic_pc.frame_rate;
+         const bool wants_blending = frame_rate >= 2 || (frame_rate == 1 && legacy_interpolation);
+@@ -5104,7 +5129,7 @@
+                 g_sonic_pc.screen_mode && !presentation.separate && !presentation.gl_top,
+                 g_sonic_pc.continuous_camera && g_sonic_pc.centralize_camera,
+                 g_sonic_pc.continuous_camera ? sonic_camera_fov_percent(g_sonic_pc.camera_fov) : 100,
+-                output_width);
++                nds_gpu3d_output_width());
+             if (was_continuous != continuous_camera.active() ||
+                 was_centered != continuous_camera.centered() ||
+                 previous_fov != continuous_camera.fov_percent()) {
+@@ -5320,20 +5345,23 @@
+         // Direct-present frames skip the adaptive compositor, so the HD
+         // surfaces must be invalidated here rather than inside it.
+         nds_gpu2d_invalidate_hd_frame();
++        uint16_t panorama_top_width = 0, panorama_bottom_width = 0;
+         const auto* panorama_top = (panorama_lcds & 1u)
+-            ? nds_gpu2d_sonic_panorama(0, panorama, &top_width) : nullptr;
++            ? nds_gpu2d_sonic_panorama(0, panorama, &panorama_top_width) : nullptr;
+         const auto* panorama_bottom = (panorama_lcds & 2u)
+-            ? nds_gpu2d_sonic_panorama(1, panorama, &bottom_width) : nullptr;
+-        if (panorama_top) {
++            ? nds_gpu2d_sonic_panorama(1, panorama, &panorama_bottom_width) : nullptr;
++        if (panorama_top && panorama_top_width == visible_width) {
+             top_pixels = panorama_top;
++            top_width = panorama_top_width;
+         } else if ((options.adaptive_screens & NDS_ADAPTIVE_TOP) &&
+                    !nds_gpu2d_direct_present_frame_active()) {
+             top_pixels = nds_gpu2d_adaptive_framebuffer(0, &top_width);
+         } else if (nds_gpu2d_direct_present_frame_active()) {
+             top_width = nds_gpu3d_output_width();
+         }
+-        if (panorama_bottom) {
++        if (panorama_bottom && panorama_bottom_width == visible_width) {
+             bottom_pixels = panorama_bottom;
++            bottom_width = panorama_bottom_width;
+         } else if (options.adaptive_screens & NDS_ADAPTIVE_BOTTOM) {
+             bottom_pixels = nds_gpu2d_adaptive_framebuffer(1, &bottom_width);
+         }
+@@ -5341,8 +5369,8 @@
+             // The scene or POWCNT1 route can change after scanout began.
+             // Keep the previous complete presentation until this plan has
+             // a matching raster. A native LCD is never a wide fallback.
+-            const bool complete = (!(panorama_lcds & 1u) || (panorama_top && top_width == visible_width)) &&
+-                                  (!(panorama_lcds & 2u) || (panorama_bottom && bottom_width == visible_width));
++            const bool complete = (!(panorama_lcds & 1u) || (panorama_top && panorama_top_width == visible_width)) &&
++                                  (!(panorama_lcds & 2u) || (panorama_bottom && panorama_bottom_width == visible_width));
+             present_this_frame &= complete;
+         }
+         phase_adaptive_ticks +=

@@ -1,0 +1,220 @@
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -9,6 +9,7 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdint>
++#include <limits>
+ #include <cstdlib>
+ #include <cstring>
+ #include <memory>
+@@ -862,13 +863,41 @@
+     const int64_t step_y = resample ? step(u.pc[affine]) : 0;
+     int64_t scaled_x = int64_t{line_x} * subpixel + step_x * stage_crop;
+     int64_t scaled_y = int64_t{line_y} * subpixel + step_y * stage_crop;
++    const auto sample_column = [&](int x) {
++        const int dx = scale_stage ? x * 256 / width : x + first_x;
++        return dx - ((dx % mosaic_width + mosaic_width) % mosaic_width);
++    };
++    int left_margin_tile = std::numeric_limits<int>::min();
++    int right_margin_tile = std::numeric_limits<int>::max();
++    if ((stage_layer && stage_edge > 0) ||
++        (world_map && (first_x < 0 || first_x + width > 256))) {
++        // Use the authored entry for the whole cell when it touches a
++        // margin. VRAM can still contain an older entry at that location.
++        const int first_outer = scale_stage ? stage_edge - 1 : -first_x - 1;
++        const int last_outer = scale_stage ? width - stage_edge : 256 - first_x;
++        const auto x_at_column = [&](int x) {
++            if (resample)
++                return static_cast<int32_t>((int64_t{line_x} * subpixel + step_x * x) >> 16);
++            return line_x + sample_column(x) * u.pa[affine];
++        };
++        const auto [low, high] = std::minmax({x_at_column(first_outer), x_at_column(last_outer)});
++        // Reserve every column touched by either seam over the affine
++        // plane, so a sloped tile is not split between scanlines.
++        const int mosaic_height =
++            (cnt & 0x0040u) ? static_cast<int>(u.bg_mosaic_y) + 1 : 1;
++        const int first_line_delta = -(y - y % mosaic_height) * u.pb[affine];
++        const int last_line_delta =
++            first_line_delta + (191 - 191 % mosaic_height) * u.pb[affine];
++        left_margin_tile = (low + std::max(first_line_delta, last_line_delta)) >> 11;
++        right_margin_tile = (high + std::min(first_line_delta, last_line_delta)) >> 11;
++    }
++
+     int cached_x = 0, cached_y = 0;
+-    bool cached_world = false, cached_cell = false;
++    bool cached_cell = false;
+     uint16_t cached_tile = 0;
+     uint32_t cached_row_address = ~0u;
+     uint64_t cached_row = 0;
+     for (int x = stage_crop; x < width - stage_crop; ++x, scaled_x += step_x, scaled_y += step_y) {
+-        const int guest_x = x + first_x;
+         int32_t final_x, final_y;
+         if (resample) {
+             // Sample the affine plane at each output column. Reusing the
+@@ -876,46 +905,35 @@
+             final_x = static_cast<int32_t>(scaled_x >> 16);
+             final_y = static_cast<int32_t>(scaled_y >> 16);
+         } else {
+-            const int dx = scale_stage ? x * 256 / width : guest_x;
+-            const int sample_x = dx - ((dx % mosaic_width + mosaic_width) % mosaic_width);
++            const int sample_x = sample_column(x);
+             final_x = line_x + sample_x * u.pa[affine];
+             final_y = line_y + sample_x * u.pc[affine];
+         }
+         const bool overflow = (static_cast<uint32_t>(final_x | final_y) & overflowmask) != 0u;
+         if (overflow && !stage_layer) continue;
+-        const uint32_t map_addr =
+-            map_base +
+-            (((((static_cast<uint32_t>(final_y) & coordmask) >> 11u)
+-                << yshift) +
+-              ((static_cast<uint32_t>(final_x) & coordmask) >> 11u))
+-             << 1u);
+-        uint16_t tile;
+-        if (!world_map) {
+-            const int x_tile = final_x >> 11;
+-            const int y_tile = final_y >> 11;
+-            // The guest DMA window can still contain old, nonempty tiles.
+-            // Draw the outer columns directly from the current stage map.
+-            const bool use_world = stage_layer && (overflow || x_tile < 0 || y_tile < 0 ||
++        const int x_tile = final_x >> 11;
++        const int y_tile = final_y >> 11;
++        if (!cached_cell || x_tile != cached_x || y_tile != cached_y) {
++            cached_x = x_tile;
++            cached_y = y_tile;
++            cached_cell = true;
++            const bool margin = x_tile <= left_margin_tile || x_tile >= right_margin_tile;
++            if (stage_layer && (margin || overflow || x_tile < 0 || y_tile < 0 ||
+                 x_tile + stage_layer->phase_x >= SonicStageTerrain::dma_tiles ||
+-                y_tile + stage_layer->phase_y >= SonicStageTerrain::dma_tiles ||
+-                x < stage_edge || x >= width - stage_edge);
+-            if (!cached_cell || x_tile != cached_x || y_tile != cached_y || use_world != cached_world) {
+-                cached_x = x_tile;
+-                cached_y = y_tile;
+-                cached_world = use_world;
+-                cached_cell = true;
+-                cached_tile = use_world ? stage_layer->tile(x_tile, y_tile)
+-                                        : bg_view16(vram, engine, map_addr);
++                y_tile + stage_layer->phase_y >= SonicStageTerrain::dma_tiles)) {
++                cached_tile = stage_layer->tile(x_tile, y_tile);
++            } else if (world_map && margin) {
++                const int map_x = std::clamp(world_map->first_column + x_tile, 0, kSonicMapWidth - 1);
++                const int map_y = std::clamp(y_tile, 0, kSonicMapHeight - 1);
++                cached_tile = world_map->entry(map_x, map_y);
++            } else {
++                const uint32_t tile_index =
++                    (((static_cast<uint32_t>(final_y) & coordmask) >> 11u) << yshift) +
++                    ((static_cast<uint32_t>(final_x) & coordmask) >> 11u);
++                cached_tile = bg_view16(vram, engine, map_base + (tile_index << 1u));
+             }
+-            tile = cached_tile;
+-        } else if (world_map && (guest_x < 0 || guest_x >= 256)) {
+-            const int map_x = std::clamp(world_map->first_column + (final_x >> 11),
+-                                         0, kSonicMapWidth - 1);
+-            const int map_y = std::clamp(final_y >> 11, 0, kSonicMapHeight - 1);
+-            tile = world_map->entry(map_x, map_y);
+-        } else {
+-            tile = bg_view16(vram, engine, map_addr);
+-        }
++        }
++        const uint16_t tile = cached_tile;
+         uint32_t tile_x =
+             (static_cast<uint32_t>(final_x) >> 8u) & 7u;
+         uint32_t tile_y =
+--- a/runner/tests/gpu2d_window_test.cpp
++++ b/runner/tests/gpu2d_window_test.cpp
+@@ -821,6 +821,87 @@
+ bool nds_title_patches_mph_adaptive_centered_native() { return false; }
+ void nds_gpu3d_set_render_xpos(uint16_t) {}
+ 
++bool test_sonic_wide_affine_tile_sources() {
++    constexpr uint16_t authored_color = 0x801fu;
++    constexpr uint16_t live_color = 0x83e0u;
++    std::array<uint8_t, 0x4000> tilemap{}, characters{};
++    for (size_t i = 0; i < tilemap.size(); i += 2)
++        tilemap[i] = 2;
++    std::fill_n(characters.data() + 64, 64, 1);
++    std::fill_n(characters.data() + 128, 64, 2);
++    NdsVramRendererView view{};
++    view.bg[0] = tilemap.data();
++    view.bg[4] = characters.data();
++    std::array<uint8_t, 0x400> palette{};
++    write16(palette, 2, authored_color);
++    write16(palette, 4, live_color);
++
++    SonicStageTerrain terrain{};
++    terrain.layers[0].matches_vram = true;
++    terrain.layers[0].entries.fill(1);
++    SonicWorldMap world_map{};
++    for (size_t i = 0; i < world_map.tiles.size(); i += 2)
++        world_map.tiles[i] = 1;
++    Unit unit{};
++    unit.bgcnt[2] = 0x8010u;  // 512px extended tilemap, character data at 64 KiB
++    BgLine line{};
++    for (const int width : {384, 448}) {
++        const int edge = (width - 256) / 2;
++        const int crop = width == 384 ? 21 : 0;
++        for (const int direction : {-1, 1}) {
++            // Set one authored pixel per output column, even with reversed PA.
++            unit.pa[0] = static_cast<int16_t>(direction * width);
++            unit.refy_internal[0] = 16 * 256;
++            for (int phase = 0; phase < 8; ++phase) {
++                unit.refx_internal[0] = (direction < 0 ? width + phase : phase) * 256;
++                decode_extended_line(unit, 0, 2, 0, palette.data(), view, line,
++                                     0, width, nullptr, &terrain, true, crop);
++                const auto tile_x = [&](int x) {
++                    return (unit.refx_internal[0] + direction * x * 256) >> 11;
++                };
++                for (int x = crop; x < width - crop; ++x) {
++                    const bool margin = x < edge || x >= width - edge ||
++                        tile_x(x) == tile_x(edge - 1) || tile_x(x) == tile_x(width - edge);
++                    if (line.color[x] != (margin ? authored_color : live_color))
++                        return false;
++                }
++            }
++        }
++    }
++
++    // With horizontal mosaic and vertical shear, a cell sampled in a
++    // margin on one scanline can appear inside the aperture on another.
++    unit.bgcnt[2] |= 0x0040u;
++    unit.bg_mosaic_x = 2;
++    unit.bg_mosaic_y = 1;
++    unit.pa[0] = 384;
++    unit.pb[0] = -64;
++    for (const int y : {0, 191}) {
++        unit.refx_internal[0] = 63 * 256 + y * unit.pb[0];
++        decode_extended_line(unit, 0, 2, y, palette.data(), view, line,
++                             0, 384, nullptr, &terrain, true, 21);
++        const int outer_pixel = y == 0 ? 62 : 97;
++        const int inner_pixel = y == 0 ? 185 : 220;
++        if (line.color[outer_pixel] != authored_color || line.color[inner_pixel] != live_color)
++            return false;
++    }
++    unit.bgcnt[2] &= ~0x0040u;
++    unit.pb[0] = 0;
++
++    // Zone map uses the same seam with its unscaled, centered coordinates.
++    unit.pa[0] = 256;
++    unit.refx_internal[0] = 75 * 256;
++    decode_extended_line(unit, 0, 2, 0, palette.data(), view, line, -43, 342, &world_map);
++    if (line.color[42] != authored_color || line.color[43] != authored_color ||
++        line.color[48] != live_color || line.color[298] != authored_color ||
++        line.color[299] != authored_color)
++        return false;
++
++    // Original mode reads the unmodified VRAM entry through both edges.
++    decode_extended_line(unit, 0, 2, 0, palette.data(), view, line);
++    return line.color[0] == live_color && line.color[255] == live_color;
++}
++
+ int main() {
+     if (!test_window_raw_decode()) return 1;
+     if (!test_window_enable_and_precedence()) return 2;
+@@ -838,5 +919,6 @@
+     if (!test_adaptive_windowed_scene_composites_wide()) return 14;
+     if (!test_sonic_wide_terrain_margin()) return 15;
+     if (!test_sonic_lcdc_bitmap_center_fill()) return 16;
++    if (!test_sonic_wide_affine_tile_sources()) return 17;
+     return 0;
+ }

@@ -1,0 +1,91 @@
+diff --git a/runner/src/gpu2d.cpp b/runner/src/gpu2d.cpp
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -1529,5 +1529,12 @@
+                   (panorama == NdsSonicPanorama::Results && bg == 1) ||
+                   (panorama == NdsSonicPanorama::WorldMap && bg == 3);
+-        if (!span[i])
++        // The Main Menu wipe planes are 512-wide maps with the strip in
++        // their first 256 columns. Keep the menu's left-aligned origin.
++        const bool menu_wipe = panorama == NdsSonicPanorama::MainMenu &&
++            bg < 3 && kind == BgKind::Text && (u.bgcnt[bg] & 0xfffcu) == 0x4084u;
++        if (menu_wipe) {
++            span[i] = true;
++            decode_text_line(u, engine, bg, y, palette, vram, bg_lines[i], -crop, width);
++        } else if (!span[i])
+             decode_bg_line(u, engine, bg, y, palette, vram, bg_lines[i]);
+         else if (kind == BgKind::Text)
+@@ -1670,6 +1677,19 @@
+             if (!(window_mask & (1u << bg))) continue;
+             const BgLine& l = bg_lines[i];
+-            if (panorama == NdsSonicPanorama::MainMenu && hud_x >= 256)
+-                column = 248 + (hud_x & 7);  // Plain tile beyond the last menu chevron.
++            if (panorama == NdsSonicPanorama::MainMenu && hud_x >= 256) {
++                if (!span[i]) {
++                    column = 255;
++                } else {
++                    const int scroll = u.bgx[bg] & 511u;
++                    // A strip in the left half is moving off the native view.
++                    // At 256 it is parked. Ignore the next wrapped occurrence.
++                    if (scroll <= 256) continue;
++                    const int leading_edge = 512 - scroll;
++                    // Let the actual leading chevron scroll into overscan,
++                    // then hold its fill before the far edge of the strip.
++                    constexpr int solid_edge = 239;
++                    column = std::min(hud_x, leading_edge + solid_edge) + crop;
++                }
++            }
+             // This plane is only the striped color backing. Fit it to the
+             // canvas while the portrait, banner text and model use native scale.
+diff --git a/runner/tests/gpu2d_window_test.cpp b/runner/tests/gpu2d_window_test.cpp
+--- a/runner/tests/gpu2d_window_test.cpp
++++ b/runner/tests/gpu2d_window_test.cpp
+@@ -840,4 +840,42 @@
+     nds_gpu2d_set_sonic_panorama(NdsSonicPanorama::None, 0u, 256, 0);
+     return track_uses_pc_raster && !wheel_uses_pc_raster && nds_gpu2d_pc_raster_needed();
++}
++
++bool test_sonic_main_menu_wipe_continues_at_the_right_edge() {
++    constexpr int raster_width = 384;
++    constexpr int width = 342;
++    constexpr int crop = (raster_width - width) / 2;
++    std::array<uint8_t, 0x4000> tilemap{}, characters{};
++    tilemap[0] = 1;
++    for (int x = 1; x < 30; ++x) tilemap[2 * x] = 2;
++    NdsVramRendererView view{};
++    view.bg[0] = tilemap.data();
++    view.bg[1] = characters.data();
++    std::fill_n(characters.data() + 66, 6, 1);
++    std::fill_n(characters.data() + 128, 8, 1);
++
++    std::array<uint8_t, 0x400> palette{};
++    write16(palette, 0, 0x4210u);
++    write16(palette, 2, 0x7e00u);
++    const uint32_t matte = rgb6(0x4210u);
++    const uint32_t wipe = rgb6(0x7e00u);
++    Unit unit{};
++    unit.dispcnt = 0x10100u;
++    unit.bgcnt[0] = 0x4084u;
++    std::array<uint32_t, raster_width> pixels{};
++    const auto render = [&](int scroll) {
++        unit.bgx[0] = scroll;
++        compose_line6(0, 0, unit, palette.data(), g_oam.data(), view, nullptr, false,
++                      pixels.data(), g_inline_scratch, nullptr, nullptr, 0, raster_width,
++                      false, NdsSonicPanorama::MainMenu, false, width);
++    };
++    render(259);
++    if (pixels[crop + 254] != matte ||
++        !std::all_of(pixels.begin() + crop + 255, pixels.begin() + crop + width,
++                     [wipe](uint32_t color) { return color == wipe; })) return false;
++    render(256);
++    if (pixels[crop + width - 1] != matte) return false;
++    render(501);
++    return pixels[crop + width - 1] == wipe;
+ }
+ 
+@@ -1315,4 +1353,5 @@
+     if (!test_sonic_boss_transition_fills_capture_edges()) return 27;
+     if (!test_sonic_emerald_wheel_skips_hidden_pc_raster()) return 28;
++    if (!test_sonic_main_menu_wipe_continues_at_the_right_edge()) return 30;
+     return 0;
+ }

@@ -1,0 +1,84 @@
+diff --git a/runner/src/frontend.cpp b/runner/src/frontend.cpp
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -5396,7 +5396,8 @@
+                 panorama_lcds = 1u;
+             } else if (scene == SonicScene::SpecialStageIntro ||
+                        scene == SonicScene::SpecialStageEmeralds) {
+-                panorama = Panorama::Special;
++                panorama = scene == SonicScene::SpecialStageEmeralds
++                    ? Panorama::SpecialEmeralds : Panorama::Special;
+                 if (scene == SonicScene::SpecialStageEmeralds) panorama_lcds = 3u;
+             } else if (view.character_art) {
+                 panorama = Panorama::CharacterArt;
+diff --git a/runner/src/gpu2d.cpp b/runner/src/gpu2d.cpp
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -1519,6 +1519,7 @@
+                   panorama == NdsSonicPanorama::BossBattle ||
+                   panorama == NdsSonicPanorama::Gameplay ||
+                   panorama == NdsSonicPanorama::Special ||
++                  panorama == NdsSonicPanorama::SpecialEmeralds ||
+                   panorama == NdsSonicPanorama::SpecialTrack ||
+                   panorama == NdsSonicPanorama::Opening ||
+                   (panorama == NdsSonicPanorama::StageReady && engine == 1) ||
+@@ -1549,7 +1550,8 @@
+     };
+     const bool extend_plates = wide &&
+         (panorama == NdsSonicPanorama::Results ||
+-         (panorama == NdsSonicPanorama::Special && y < 51) ||
++         ((panorama == NdsSonicPanorama::Special ||
++           panorama == NdsSonicPanorama::SpecialEmeralds) && y < 51) ||
+          (panorama == NdsSonicPanorama::StageReady && engine == 1 && y >= 148 && y < 180));
+     const bool rails = panorama != NdsSonicPanorama::Results;
+     const auto rail_color = [](uint32_t color) {
+@@ -3557,6 +3559,9 @@
+ }
+ 
+ bool nds_gpu2d_pc_raster_needed() {
++    // The widescreen emerald results show Engine B's wheel. Engine A
++    // still renders at native resolution for the DS scanout and capture.
++    if (g_sonic_panorama.mode == NdsSonicPanorama::SpecialEmeralds) return false;
+     const uint32_t dispcnt = g_unit[0].dispcnt;
+     // Use HD if either the finished scanouts or live registers expect BG0 3D.
+     // Display capture still needs a native raster when it feeds sprite VRAM.
+diff --git a/runner/src/gpu2d.h b/runner/src/gpu2d.h
+--- a/runner/src/gpu2d.h
++++ b/runner/src/gpu2d.h
+@@ -83,7 +83,7 @@
+ // single-window transition. The pointer is valid until the next frame.
+ const uint32_t* nds_gpu2d_sonic_camera_gap(int* height);
+ enum class NdsSonicPanorama : uint8_t {
+-    None, Fixed, Scene, Gameplay, Title, Options, MainMenu, CharacterArt, WorldMap, Panel, StageReady, Results, Special, SpecialTrack, Opening, BossBattle, BossTransition
++    None, Fixed, Scene, Gameplay, Title, Options, MainMenu, CharacterArt, WorldMap, Panel, StageReady, Results, Special, SpecialTrack, Opening, BossBattle, BossTransition, SpecialEmeralds
+ };
+ void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t visible_width, uint16_t hud_inset);
+ // World origins use the camera's 24.8 fixed-point units.
+diff --git a/runner/tests/gpu2d_window_test.cpp b/runner/tests/gpu2d_window_test.cpp
+--- a/runner/tests/gpu2d_window_test.cpp
++++ b/runner/tests/gpu2d_window_test.cpp
+@@ -828,6 +828,17 @@
+            std::equal(native, native + 256, output + margin) &&
+            std::all_of(output + margin + 256, output + width,
+                        [](uint32_t pixel) { return pixel == fade; });
++}
++
++bool test_sonic_emerald_wheel_skips_hidden_pc_raster() {
++    nds_gpu2d_reset();
++    g_unit[0].dispcnt = 0x10108u;  // BG0 displays 3D on Engine A.
++    nds_gpu2d_set_sonic_panorama(NdsSonicPanorama::SpecialTrack, 2u, 342, 0);
++    const bool track_uses_pc_raster = nds_gpu2d_pc_raster_needed();
++    nds_gpu2d_set_sonic_panorama(NdsSonicPanorama::SpecialEmeralds, 3u, 342, 0);
++    const bool wheel_uses_pc_raster = nds_gpu2d_pc_raster_needed();
++    nds_gpu2d_set_sonic_panorama(NdsSonicPanorama::None, 0u, 256, 0);
++    return track_uses_pc_raster && !wheel_uses_pc_raster && nds_gpu2d_pc_raster_needed();
+ }
+ 
+ // Minimal device implementations required by the production renderer object.
+@@ -1302,5 +1313,6 @@
+     if (!test_sonic_wide_stage_frame_with_late_affine_registers()) return 25;
+     if (!test_sonic_wide_upload_aligns_when_sparse_probes_repeat()) return 26;
+     if (!test_sonic_boss_transition_fills_capture_edges()) return 27;
++    if (!test_sonic_emerald_wheel_skips_hidden_pc_raster()) return 28;
+     return 0;
+ }

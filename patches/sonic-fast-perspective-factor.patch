@@ -1,0 +1,50 @@
+--- a/runner/vendor/melonds/GPU3D_Compute_shaders.h
++++ b/runner/vendor/melonds/GPU3D_Compute_shaders.h
+@@ -104,17 +104,37 @@
+ 
+     if (span.X0 != span.X1)
+     {
+-        uint numLo = uint(x) * uint(span.W0);
+-        uint numHi = 0U;
+-        numHi |= numLo >> (32U-YFactorShift);
+-        numLo <<= YFactorShift;
+-
+-        uint den = uint(x) * uint(span.W0) + uint(span.X1 - span.X0 - x) * uint(span.W1);
+-
+-        if (den == 0)
++        uint numerator = uint(x) * uint(span.W0);
++        uint numHi = numerator >> (32U-YFactorShift);
++        uint numLo = numerator << YFactorShift;
++
++        uint den = numerator + uint(span.X1 - span.X0 - x) * uint(span.W1);
++
++        if (den == 0U)
+             return 0;
+-        else
+-            return int(Div64_32_32(numHi, numLo, den));
++
++#ifdef CompactWideTiles
++        // The perspective factor normally fits in 0..256. Estimate it
++        // cheaply, then verify the quotient against the original integer
++        // numerator. Unexpected values use the full software division.
++        if (numerator <= den)
++        {
++            uint estimate = uint(float(numerator) / float(den) * float(1U << YFactorShift) + 0.5);
++            uint hi, lo;
++            umulExtended(estimate, den, hi, lo);
++            bool overshoot = hi > numHi || (hi == numHi && lo > numLo);
++            uint borrow;
++            lo = usubBorrow(lo, overshoot ? den : 0U, borrow);
++            hi -= borrow;
++            estimate -= uint(overshoot);
++
++            uint remLo = usubBorrow(numLo, lo, borrow);
++            uint remHi = numHi - hi - borrow;
++            if (remHi == 0U && remLo < den)
++                return int(estimate);
++        }
++#endif
++        return int(Div64_32_32(numHi, numLo, den));
+     }
+     else
+     {

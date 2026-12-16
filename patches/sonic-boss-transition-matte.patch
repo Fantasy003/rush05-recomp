@@ -1,0 +1,107 @@
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -5420,12 +5420,14 @@
+                 panorama = Panorama::SpecialTrack;
+             else if (view.boss_panel)
+                 panorama = Panorama::BossBattle;
+-            else if (scene == SonicScene::BossTransition || scene == SonicScene::BossVictory) {
+-                panorama = Panorama::Scene;
++            else if (scene == SonicScene::BossTransition) {
+                 // The model crosses between LCD cameras during this sequence.
+                 // Publish both views so either selected camera has a wide frame.
+-                if (scene == SonicScene::BossTransition) panorama_lcds = 3u;
+-            } else
++                panorama = Panorama::BossTransition;
++                panorama_lcds = 3u;
++            } else if (scene == SonicScene::BossVictory)
++                panorama = Panorama::Scene;
++            else
+                 panorama = Panorama::Fixed;
+         }
+         nds_gpu2d_set_sonic_panorama(panorama, panorama_lcds, visible_width, kSonicHudInsets[g_sonic_pc.hud_inset]);
+--- a/runner/src/gpu2d.h
++++ b/runner/src/gpu2d.h
+@@ -83,7 +83,7 @@
+ // single-window transition. The pointer is valid until the next frame.
+ const uint32_t* nds_gpu2d_sonic_camera_gap(int* height);
+ enum class NdsSonicPanorama : uint8_t {
+-    None, Fixed, Scene, Gameplay, Title, Options, MainMenu, CharacterArt, WorldMap, Panel, StageReady, Results, Special, SpecialTrack, Opening, BossBattle
++    None, Fixed, Scene, Gameplay, Title, Options, MainMenu, CharacterArt, WorldMap, Panel, StageReady, Results, Special, SpecialTrack, Opening, BossBattle, BossTransition
+ };
+ void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t visible_width, uint16_t hud_inset);
+ // World origins use the camera's 24.8 fixed-point units.
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -1515,6 +1515,7 @@
+         // Only panorama backgrounds with real coverage can sample outside
+         // the DS viewport. Fixed panels and portraits keep their own origin.
+         span[i] = panorama == NdsSonicPanorama::Scene ||
++                  panorama == NdsSonicPanorama::BossTransition ||
+                   panorama == NdsSonicPanorama::BossBattle ||
+                   panorama == NdsSonicPanorama::Gameplay ||
+                   panorama == NdsSonicPanorama::Special ||
+@@ -2794,6 +2795,12 @@
+     const auto& u = job.unit[engine];
+     const auto* native = g_fb[job.buffer][lcd].data() + job.y * 256;
+     const bool options_front = frame.mode == NdsSonicPanorama::Options && lcd == 1;
++    if (frame.mode == NdsSonicPanorama::BossTransition && engine == 1) {
++        // The second engine displays a native-width capture. Beyond the
++        // capture the backdrop palette flashes white on alternate frames.
++        place_native_sonic_line(dst, frame.width, native);
++        return;
++    }
+     if (frame.mode == NdsSonicPanorama::Fixed && native[0] == native[255]) {
+         const unsigned value = native[0] & 255u;
+         if ((native[0] & 0xffffffu) == value * 0x010101u) {
+--- a/runner/tests/gpu2d_window_test.cpp
++++ b/runner/tests/gpu2d_window_test.cpp
+@@ -792,6 +792,42 @@
+     return delta_x == delta_y && delta_x != 0 &&
+            (filled[0] & 255u) == 0 && (filled[width - 1] & 255u) == 255u &&
+            (filled[0] >> 8) > 0 && (filled[(height - 1) * width] >> 8) < height - 1;
++}
++
++bool test_sonic_boss_transition_fills_capture_edges() {
++    constexpr int width = 342;
++    constexpr int margin = (width - 256) / 2;
++    constexpr uint32_t clear = 0xff000000u;
++    constexpr uint32_t fade = 0xff414141u;
++    nds_gpu2d_reset();
++    LineJob job{};
++    job.panorama = {NdsSonicPanorama::Scene, 3u, width};
++    job.screen[1] = 0;
++    job.engine_active[1] = true;
++    job.unit[1].dispcnt = 0x10000u;
++    std::array<uint8_t, 0x400> palette{};
++    write16(palette, 0, 0x7fffu);
++    job.palette[1] = palette.data();
++    job.oam[1] = g_oam.data();
++    job.vram[1] = &g_view;
++    auto* native = g_fb[job.buffer][job.screen[1]].data();
++    std::fill_n(native, 256, fade);
++    native[0] = clear;
++    native[128] = 0xff0830c7u;
++    const uint16_t previous_width = g_3d_output_width;
++    g_3d_output_width = 384;
++    render_sonic_panorama_line(job, 1, g_inline_scratch);
++    const auto* output = g_sonic_panorama_pixels[job.buffer][job.screen[1]].data();
++    const uint32_t uncovered = to_rgb32(rgb6(0x7fffu));
++    const bool wide_backdrop = output[0] == uncovered && output[width - 1] == uncovered;
++    job.panorama.mode = NdsSonicPanorama::BossTransition;
++    render_sonic_panorama_line(job, 1, g_inline_scratch);
++    g_3d_output_width = previous_width;
++    return wide_backdrop && std::all_of(output, output + margin,
++                       [](uint32_t pixel) { return pixel == clear; }) &&
++           std::equal(native, native + 256, output + margin) &&
++           std::all_of(output + margin + 256, output + width,
++                       [](uint32_t pixel) { return pixel == fade; });
+ }
+ 
+ // Minimal device implementations required by the production renderer object.
+@@ -1265,5 +1301,6 @@
+     if (!test_sonic_wide_affine_obj_samples_fractional_columns()) return 23;
+     if (!test_sonic_wide_stage_frame_with_late_affine_registers()) return 25;
+     if (!test_sonic_wide_upload_aligns_when_sparse_probes_repeat()) return 26;
++    if (!test_sonic_boss_transition_fills_capture_edges()) return 27;
+     return 0;
+ }

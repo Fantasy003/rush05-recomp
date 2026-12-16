@@ -1,0 +1,24 @@
+--- a/runner/src/gpu3d.cpp
++++ b/runner/src/gpu3d.cpp
+@@ -311,8 +311,10 @@
+     g_compute_fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+     glFlush();
+     g_compute_rendered_frame = false;
+-    const bool failed =
+-        compute_gl_stage_failed("frame render/readback submit");
++    // A successful fence covers the submission. Check GL errors after
++    // waiting for it, when the display has had a chance to run.
++    const bool failed = !g_compute_fence;
++    if (failed) compute_gl_stage_failed("frame render/readback fence");
+     if (profiling()) {
+         profile_add(g_gpu3d_profile.compute_submit_ns, start);
+         profile_add(g_gpu3d_profile.compute_sync_ns, start);
+@@ -377,7 +379,7 @@
+     }
+     compute_drop_fence();
+     g_compute_readback_pending = false;
+-    const bool failed = compute_gl_stage_failed("frame readback map");
++    const bool failed = compute_gl_stage_failed("frame render/readback completion");
+     profile_add(g_gpu3d_profile.compute_readback_ns, readback_start);
+     ++g_gpu3d_profile.compute_readback_calls;
+     if (profiling()) {

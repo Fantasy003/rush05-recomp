@@ -1,0 +1,218 @@
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -182,22 +182,25 @@
+     static constexpr int tile_pixels = 8;
+     static constexpr int dma_tiles = 64;
+     // The 512-pixel world cap includes up to 128 extra pixels on either side.
+-    static constexpr int before_x = (512 - 256) / (2 * tile_pixels);
+-    static constexpr int before_y = 8;
++    // A plane can upload a nearby tile window under the same camera tick.
++    // Retain enough authored tiles to sample either origin at the edges.
++    static constexpr int origin_search = 3;
++    static constexpr int before_x = (512 - 256) / (2 * tile_pixels) + origin_search;
++    static constexpr int before_y = 8 + origin_search;
+     static constexpr int columns = dma_tiles + 2 * before_x;
+     static constexpr int rows = dma_tiles + 2 * before_y;
+     struct Layer {
+         std::array<uint16_t, columns * rows> entries{};
+         bool matches_vram = false;
++        int origin_offset_x = 0, origin_offset_y = 0;
++        int phase_x = 0, phase_y = 0;
+         uint16_t tile(int x, int y) const {
+-            x += before_x;
+-            y += before_y;
++            x += before_x + origin_offset_x;
++            y += before_y + origin_offset_y;
+             return x >= 0 && x < columns && y >= 0 && y < rows ? entries[y * columns + x] : 0u;
+         }
+     };
+     std::array<Layer, 2> layers;
+-    int phase_x = 0;
+-    int phase_y = 0;
+ };
+ SonicStageTerrain g_sonic_stage_terrain[2];
+ struct SonicStageOrigin {
+@@ -893,7 +896,8 @@
+             // The guest DMA window can still contain old, nonempty tiles.
+             // Draw the outer columns directly from the current stage map.
+             const bool use_world = stage_layer && (overflow || x_tile < 0 || y_tile < 0 ||
+-                x_tile + terrain->phase_x >= 64 || y_tile + terrain->phase_y >= 64 ||
++                x_tile + stage_layer->phase_x >= SonicStageTerrain::dma_tiles ||
++                y_tile + stage_layer->phase_y >= SonicStageTerrain::dma_tiles ||
+                 x < stage_edge || x >= width - stage_edge);
+             if (!cached_cell || x_tile != cached_x || y_tile != cached_y || use_world != cached_world) {
+                 cached_x = x_tile;
+@@ -2117,6 +2121,55 @@
+ // write could change is captured here, and the two pieces of renderer-owned
+ // mutable state -- the BG2/BG3 affine accumulators and the DISPCAPCNT enable
+ // latch -- are advanced here and nowhere else.
++using SonicTerrainProbe = std::array<uint16_t, 25>;
++constexpr std::array kSonicProbeX{7, 13, 19, 25, 31};
++constexpr std::array kSonicProbeY{2, 7, 13, 19, 25};
++
++// Both affine layers use the same world map origin as a starting point.
++// Identify the actual origin of each VRAM upload before filling its margins.
++void align_sonic_terrain_plane(SonicStageTerrain::Layer& layer, const SonicTerrainProbe& vram_tiles,
++                              int world_x, int world_y) {
++    constexpr int match_minimum = 22;
++    const auto score = [&](int dx, int dy) {
++        int matches = 0;
++        size_t i = 0;
++        for (int y : kSonicProbeY)
++            for (int x : kSonicProbeX)
++                matches += layer.tile(x + dx, y + dy) == vram_tiles[i++];
++        return matches;
++    };
++    layer.origin_offset_x = 0;
++    layer.origin_offset_y = 0;
++    layer.matches_vram = score(0, 0) >= match_minimum;
++    if (!layer.matches_vram) {
++        constexpr int search = SonicStageTerrain::origin_search;
++        int best = match_minimum - 1;
++        int best_x = 0, best_y = 0;
++        bool unique = false;
++        for (int dy = -search; dy <= search; ++dy) {
++            for (int dx = -search; dx <= search; ++dx) {
++                if (!dx && !dy) continue;
++                const int matches = score(dx, dy);
++                if (matches > best) {
++                    best = matches;
++                    best_x = dx;
++                    best_y = dy;
++                    unique = true;
++                } else if (matches == best) {
++                    unique = false;
++                }
++            }
++        }
++        if (unique) {
++            layer.origin_offset_x = best_x;
++            layer.origin_offset_y = best_y;
++            layer.matches_vram = true;
++        }
++    }
++    layer.phase_x = (world_x + layer.origin_offset_x) & 7;
++    layer.phase_y = (world_y + layer.origin_offset_y) & 7;
++}
++
+ void snapshot_sonic_stage_terrain(SonicStageTerrain& out, const Unit& unit,
+                                   const NdsVramRendererView& vram) {
+     constexpr uint32_t camera = 0x0236aad8u;
+@@ -2142,8 +2195,13 @@
+     const int first_y = g_sonic_stage_origin.valid ? g_sonic_stage_origin.y :
+         ((position.y >> 8) + offset[1]) >> 3;
+     const uint32_t atlas = maps[0];
+-    out.phase_x = first_x & 7;
+-    out.phase_y = first_y & 7;
++    struct AtlasBlock {
++        uint32_t address = 0;
++        std::array<uint16_t, 64> entries;
++    };
++    // The atlas is read synchronously before the guest can rewrite it.
++    // Both planes commonly reference the same few blank or repeated blocks.
++    std::array<AtlasBlock, 32> block_cache;
+     for (int plane = 0; plane < 2; ++plane) {
+         auto& layer = out.layers[plane];
+         layer.matches_vram = false;
+@@ -2159,7 +2217,6 @@
+         layer.entries.fill(0);
+         const int left = first_x - out.before_x, top = first_y - out.before_y;
+         const int right = left + out.columns, bottom = top + out.rows;
+-        std::array<uint16_t, 64> block{};
+         for (int by = std::max(0, top >> 3); by < std::min(rows, (bottom + 7) >> 3); ++by) {
+             for (int bx = std::max(0, left >> 3); bx < std::min(cols, (right + 7) >> 3); ++bx) {
+                 const int x = bx * 8 - left, y = by * 8 - top;
+@@ -2169,10 +2226,15 @@
+                 uint16_t id = 0;
+                 if (!copy(layout + 4u + static_cast<uint32_t>(by * cols + bx) * 2u, id)) continue;
+                 const uint32_t tile_block = atlas + uint32_t{id} * 128u;
+-                if (tile_block > ram_end - sizeof(block)) continue;
+-                if (!copy(tile_block, block)) continue;
++                auto& block = block_cache[id % block_cache.size()];
++                if (tile_block > ram_end - sizeof(block.entries)) continue;
++                if (block.address != tile_block) {
++                    block.address = 0;
++                    if (!copy(tile_block, block.entries)) continue;
++                    block.address = tile_block;
++                }
+                 for (int r = start_y; r < end_y; ++r)
+-                    std::copy_n(block.data() + r * 8 + start_x, end_x - start_x,
++                    std::copy_n(block.entries.data() + r * 8 + start_x, end_x - start_x,
+                                 layer.entries.data() + (y + r) * out.columns + x + start_x);
+             }
+         }
+@@ -2180,12 +2242,13 @@
+         // saved states can temporarily have a different affine map in VRAM.
+         const uint32_t map_base = ((unit.bgcnt[plane + 2] & 0x1f00u) << 3u) +
+                                   ((unit.dispcnt & 0x38000000u) >> 11u);
+-        int matches = 0;
+-        for (int y : {2, 7, 13, 19, 25}) {
+-            for (int x : {7, 13, 19, 25, 31})
+-                matches += layer.tile(x, y) == bg_view16(vram, 0, map_base + (y * 64 + x) * 2u);
+-        }
+-        layer.matches_vram = matches >= 22;
++        SonicTerrainProbe vram_tiles;
++        size_t i = 0;
++        for (int y : kSonicProbeY)
++            for (int x : kSonicProbeX)
++                vram_tiles[i++] = bg_view16(vram, 0,
++                    map_base + (y * SonicStageTerrain::dma_tiles + x) * 2u);
++        align_sonic_terrain_plane(layer, vram_tiles, first_x, first_y);
+     }
+ }
+
+@@ -3665,7 +3728,10 @@
+ void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t width, uint16_t hud_inset) {
+     g_sonic_panorama = {mode, lcd_mask, width, hud_inset};
+     g_sonic_world_map = nullptr;
+-    if (mode != NdsSonicPanorama::Gameplay) g_sonic_stage_origin = {};
++}
++
++void nds_gpu2d_clear_sonic_stage_origin() {
++    g_sonic_stage_origin = {};
+ }
+
+ void nds_gpu2d_latch_sonic_stage_origin(int tile_x, int tile_y) {
+--- a/runner/src/gpu2d.h
++++ b/runner/src/gpu2d.h
+@@ -85,6 +85,7 @@
+ };
+ void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t visible_width, uint16_t hud_inset);
+ void nds_gpu2d_latch_sonic_stage_origin(int tile_x, int tile_y);
++void nds_gpu2d_clear_sonic_stage_origin();
+ void nds_gpu2d_set_sonic_world_map(uint32_t work);
+ const uint32_t* nds_gpu2d_sonic_panorama(int lcd, NdsSonicPanorama mode, uint16_t* width);
+ const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width);
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -5264,11 +5264,11 @@
+             if (view.opening_art) {
+                 panorama = Panorama::Opening;
+                 panorama_lcds = 1u;
+-            }
+-            else if (scene == SonicScene::SpecialStageIntro ||
+-                     scene == SonicScene::SpecialStageEmeralds)
++            } else if (scene == SonicScene::SpecialStageIntro ||
++                       scene == SonicScene::SpecialStageEmeralds) {
+                 panorama = Panorama::Special;
+-            else if (view.character_art) {
++                if (scene == SonicScene::SpecialStageEmeralds) panorama_lcds = 3u;
++            } else if (view.character_art) {
+                 panorama = Panorama::CharacterArt;
+                 panorama_lcds = 1u;
+             } else if (view.title_backdrop)
+@@ -5293,9 +5293,12 @@
+             else if (view.special_stage_play)
+                 panorama = Panorama::SpecialTrack;
+             else if (view.boss_panel || scene == SonicScene::BossTransition ||
+-                     scene == SonicScene::BossVictory)
++                     scene == SonicScene::BossVictory) {
+                 panorama = Panorama::Scene;
+-            else
++                // The model crosses between LCD cameras during this sequence.
++                // Publish both views so either selected camera has a wide frame.
++                if (scene == SonicScene::BossTransition) panorama_lcds = 3u;
++            } else
+                 panorama = Panorama::Fixed;
+         }
+         nds_gpu2d_set_sonic_panorama(panorama, panorama_lcds, visible_width, kSonicHudInsets[g_sonic_pc.hud_inset]);

@@ -1,0 +1,331 @@
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -181,6 +181,7 @@
+ // Keep the authored columns past that upload window for the wide renderer.
+ struct SonicStageTerrain {
+     static constexpr int tile_pixels = 8;
++    static constexpr int tiles_per_metatile = 8;
+     static constexpr int dma_tiles = 64;
+     // The 512-pixel world cap includes up to 128 extra pixels on either side.
+     // A plane can upload a nearby tile window under the same camera tick.
+@@ -194,7 +195,8 @@
+         std::array<uint16_t, columns * rows> entries{};
+         bool matches_vram = false;
+         int origin_offset_x = 0, origin_offset_y = 0;
+-        int phase_x = 0, phase_y = 0;
++        int uploaded_columns = 0, uploaded_rows = 0;
++        uint32_t map_base = 0;
+         uint16_t tile(int x, int y) const {
+             x += before_x + origin_offset_x;
+             y += before_y + origin_offset_y;
+@@ -207,6 +209,7 @@
+ struct SonicStageOrigin {
+     int x = 0;
+     int y = 0;
++    int pixel_width = 0, pixel_height = 0;
+     bool valid = false;
+ };
+ SonicStageOrigin g_sonic_stage_origin;
+@@ -850,9 +853,9 @@
+     }
+     const bool extpal = (u.dispcnt & 0x40000000u) != 0u;
+     yshift -= 3u;
+-    const auto* stage_layer = terrain && terrain->layers[affine].matches_vram
+-        ? &terrain->layers[affine] : nullptr;
+-    const int stage_edge = (width - 256) / 2;
++    const auto* stage_layer = terrain ? &terrain->layers[affine] : nullptr;
++    if (stage_layer && (!stage_layer->matches_vram || stage_layer->map_base != map_base))
++        stage_layer = nullptr;
+     const bool resample = scale_stage && mosaic_width == 1;
+     constexpr int64_t subpixel = 1 << 16;
+     const auto step = [width](int32_t coefficient) -> int64_t {
+@@ -869,18 +872,11 @@
+     };
+     int left_margin_tile = std::numeric_limits<int>::min();
+     int right_margin_tile = std::numeric_limits<int>::max();
+-    if ((stage_layer && stage_edge > 0) ||
+-        (world_map && (first_x < 0 || first_x + width > 256))) {
+-        // Use the authored entry for the whole cell when it touches a
+-        // margin. VRAM can still contain an older entry at that location.
+-        const int first_outer = scale_stage ? stage_edge - 1 : -first_x - 1;
+-        const int last_outer = scale_stage ? width - stage_edge : 256 - first_x;
+-        const auto x_at_column = [&](int x) {
+-            if (resample)
+-                return static_cast<int32_t>((int64_t{line_x} * subpixel + step_x * x) >> 16);
+-            return line_x + sample_column(x) * u.pa[affine];
+-        };
+-        const auto [low, high] = std::minmax({x_at_column(first_outer), x_at_column(last_outer)});
++    if (world_map && (first_x < 0 || first_x + width > 256)) {
++        // Use the authored entry for the whole cell when it touches a margin.
++        const int first_outer = line_x + sample_column(-first_x - 1) * u.pa[affine];
++        const int last_outer = line_x + sample_column(256 - first_x) * u.pa[affine];
++        const auto [low, high] = std::minmax({first_outer, last_outer});
+         // Reserve every column touched by either seam over the affine
+         // plane, so a sloped tile is not split between scanlines.
+         const int mosaic_height =
+@@ -918,9 +914,10 @@
+             cached_y = y_tile;
+             cached_cell = true;
+             const bool margin = x_tile <= left_margin_tile || x_tile >= right_margin_tile;
+-            if (stage_layer && (margin || overflow || x_tile < 0 || y_tile < 0 ||
+-                x_tile + stage_layer->phase_x >= SonicStageTerrain::dma_tiles ||
+-                y_tile + stage_layer->phase_y >= SonicStageTerrain::dma_tiles)) {
++            if (stage_layer && (overflow || x_tile < 0 || y_tile < 0 ||
++                x_tile >= stage_layer->uploaded_columns || y_tile >= stage_layer->uploaded_rows)) {
++                // Extend only where the guest did not upload a valid entry.
++                // Its live terrain (including tile edits) always takes priority.
+                 cached_tile = stage_layer->tile(x_tile, y_tile);
+             } else if (world_map && margin) {
+                 const int map_x = std::clamp(world_map->first_column + x_tile, 0, kSonicMapWidth - 1);
+@@ -2145,15 +2142,25 @@
+ 
+ // Both affine layers use the same world map origin as a starting point.
+ // Identify the actual origin of each VRAM upload before filling its margins.
+-void align_sonic_terrain_plane(SonicStageTerrain::Layer& layer, const SonicTerrainProbe& vram_tiles,
+-                              int world_x, int world_y) {
+-    constexpr int match_minimum = 22;
++void align_sonic_terrain_plane(SonicStageTerrain::Layer& layer, const SonicTerrainProbe& vram_tiles) {
++    const auto valid_probe = [&](int x, int y) {
++        return x < layer.uploaded_columns && y < layer.uploaded_rows;
++    };
++    int samples = 0;
++    for (int y : kSonicProbeY)
++        for (int x : kSonicProbeX)
++            samples += valid_probe(x, y);
++    if (samples < static_cast<int>(vram_tiles.size() / 2)) return;
++    const int match_minimum = (22 * samples + 24) / 25;
+     const auto score = [&](int dx, int dy) {
+         int matches = 0;
+         size_t i = 0;
+         for (int y : kSonicProbeY)
+-            for (int x : kSonicProbeX)
+-                matches += layer.tile(x + dx, y + dy) == vram_tiles[i++];
++            for (int x : kSonicProbeX) {
++                if (valid_probe(x, y))
++                    matches += layer.tile(x + dx, y + dy) == vram_tiles[i];
++                ++i;
++            }
+         return matches;
+     };
+     layer.origin_offset_x = 0;
+@@ -2184,8 +2191,18 @@
+             layer.matches_vram = true;
+         }
+     }
+-    layer.phase_x = (world_x + layer.origin_offset_x) & 7;
+-    layer.phase_y = (world_y + layer.origin_offset_y) & 7;
++}
++
++// The stage streamer copies ceil(extent / 8) + 1 entries from a 64-tile
++// staging row. Its source starts partway through the first metatile.
++// Anything copied past the end of that row belongs to another row.
++int sonic_uploaded_tiles(int pixel_extent, int origin_tile) {
++    if (pixel_extent <= 0) return 0;
++    constexpr int tile_pixels = SonicStageTerrain::tile_pixels;
++    constexpr int metatile_tiles = SonicStageTerrain::tiles_per_metatile;
++    const int requested = (pixel_extent + tile_pixels - 1) / tile_pixels + 1;
++    const int phase = origin_tile & (metatile_tiles - 1);
++    return std::min(requested, SonicStageTerrain::dma_tiles - phase);
+ }
+ 
+ void snapshot_sonic_stage_terrain(SonicStageTerrain& out, const Unit& unit,
+@@ -2193,25 +2210,30 @@
+     constexpr uint32_t camera = 0x0236aad8u;
+     constexpr uint32_t ram_first = 0x02000000u;
+     constexpr uint32_t ram_end = 0x02400000u;
+-    struct {
+-        int32_t x, y;
+-    } position{};
+-    std::array<int16_t, 2> offset{};
+     std::array<uint32_t, 3> maps{};
+     const auto copy = [](uint32_t address, auto& value) {
+         return bus_debug_copy(9, address, reinterpret_cast<uint8_t*>(&value), sizeof(value));
+     };
+-    if (!copy(camera + 4u, position) || !copy(camera + 0x18u, offset) ||
+-        !copy(camera + 0x130u, maps)) {
+-        for (auto& layer : out.layers) layer.matches_vram = false;
+-        return;
+-    }
+-    // The player can update the live camera again after the tile upload.
+-    // Use the origin supplied at the upload call site for this VRAM window.
+-    const int first_x = g_sonic_stage_origin.valid ? g_sonic_stage_origin.x :
+-        ((position.x >> 8) + offset[0]) >> 3;
+-    const int first_y = g_sonic_stage_origin.valid ? g_sonic_stage_origin.y :
+-        ((position.y >> 8) + offset[1]) >> 3;
++    for (auto& layer : out.layers) layer.matches_vram = false;
++    if (!copy(camera + 0x130u, maps)) return;
++
++    // The upload call uses camera extents and origin from the same tick.
++    auto origin = g_sonic_stage_origin;
++    if (!origin.valid) {
++        std::array<int32_t, 2> position{};
++        std::array<int16_t, 2> offset{}, extent{};
++        if (!copy(camera + 4u, position) || !copy(camera + 0x18u, offset) ||
++            !copy(camera + 0x1eu, extent))
++            return;
++        origin.x = ((position[0] >> 8) + offset[0]) >> 3;
++        origin.y = ((position[1] >> 8) + offset[1]) >> 3;
++        origin.pixel_width = extent[0];
++        origin.pixel_height = extent[1];
++    }
++    const int first_x = origin.x, first_y = origin.y;
++    const int uploaded_columns = sonic_uploaded_tiles(origin.pixel_width, first_x);
++    const int uploaded_rows = sonic_uploaded_tiles(origin.pixel_height, first_y);
++    if (!uploaded_columns || !uploaded_rows) return;
+     const uint32_t atlas = maps[0];
+     struct AtlasBlock {
+         uint32_t address = 0;
+@@ -2222,7 +2244,9 @@
+     std::array<AtlasBlock, 32> block_cache;
+     for (int plane = 0; plane < 2; ++plane) {
+         auto& layer = out.layers[plane];
+-        layer.matches_vram = false;
++        if ((unit.bgcnt[plane + 2] & 0xc080u) != 0x8000u ||
++            bg_kind(unit, plane + 2) != BgKind::Extended)
++            continue;
+         const uint32_t layout = maps[plane + 1];
+         if (atlas < ram_first || atlas > ram_end - 128u ||
+             layout < ram_first || layout > ram_end - 4u) continue;
+@@ -2266,7 +2290,10 @@
+             for (int x : kSonicProbeX)
+                 vram_tiles[i++] = bg_view16(vram, 0,
+                     map_base + (y * SonicStageTerrain::dma_tiles + x) * 2u);
+-        align_sonic_terrain_plane(layer, vram_tiles, first_x, first_y);
++        layer.uploaded_columns = uploaded_columns;
++        layer.uploaded_rows = uploaded_rows;
++        layer.map_base = map_base;
++        align_sonic_terrain_plane(layer, vram_tiles);
+     }
+ }
+ 
+@@ -3752,8 +3779,8 @@
+     g_sonic_stage_origin = {};
+ }
+ 
+-void nds_gpu2d_latch_sonic_stage_origin(int tile_x, int tile_y) {
+-    g_sonic_stage_origin = {tile_x, tile_y, true};
++void nds_gpu2d_latch_sonic_stage_origin(int tile_x, int tile_y, int pixel_width, int pixel_height) {
++    g_sonic_stage_origin = {tile_x, tile_y, pixel_width, pixel_height, true};
+ }
+ 
+ void nds_gpu2d_set_sonic_world_map(uint32_t work) {
+--- a/runner/src/gpu2d.h
++++ b/runner/src/gpu2d.h
+@@ -84,7 +84,7 @@
+     None, Fixed, Scene, Gameplay, Title, Options, MainMenu, CharacterArt, WorldMap, Panel, StageReady, Results, Special, SpecialTrack, Opening
+ };
+ void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t visible_width, uint16_t hud_inset);
+-void nds_gpu2d_latch_sonic_stage_origin(int tile_x, int tile_y);
++void nds_gpu2d_latch_sonic_stage_origin(int tile_x, int tile_y, int pixel_width, int pixel_height);
+ void nds_gpu2d_clear_sonic_stage_origin();
+ void nds_gpu2d_set_sonic_world_map(uint32_t work);
+ const uint32_t* nds_gpu2d_sonic_panorama(int lcd, NdsSonicPanorama mode, uint16_t* width);
+--- a/runner/tests/gpu2d_window_test.cpp
++++ b/runner/tests/gpu2d_window_test.cpp
+@@ -837,8 +837,19 @@
+     write16(palette, 4, live_color);
+ 
+     SonicStageTerrain terrain{};
+-    terrain.layers[0].matches_vram = true;
+-    terrain.layers[0].entries.fill(1);
++    auto& layer = terrain.layers[0];
++    layer.matches_vram = true;
++    layer.uploaded_columns = 46;
++    layer.uploaded_rows = 3;
++    // A changing atlas origin changes alternating tile colors. That must
++    // affect only the cells beyond the guest's known upload.
++    std::fill_n(characters.data() + 192, 64, 3);
++    constexpr uint16_t alternate_color = 0xfc00u;
++    write16(palette, 6, alternate_color);
++    for (int y = 0; y < SonicStageTerrain::rows; ++y)
++        for (int x = 0; x < SonicStageTerrain::columns; ++x)
++            layer.entries[y * SonicStageTerrain::columns + x] =
++                ((x - SonicStageTerrain::before_x) & 1) ? 3 : 1;
+     SonicWorldMap world_map{};
+     for (size_t i = 0; i < world_map.tiles.size(); i += 2)
+         world_map.tiles[i] = 1;
+@@ -846,13 +857,13 @@
+     unit.bgcnt[2] = 0x8010u;  // 512px extended tilemap, character data at 64 KiB
+     BgLine line{};
+     for (const int width : {384, 448}) {
+-        const int edge = (width - 256) / 2;
+         const int crop = width == 384 ? 21 : 0;
+         for (const int direction : {-1, 1}) {
+             // Set one authored pixel per output column, even with reversed PA.
+             unit.pa[0] = static_cast<int16_t>(direction * width);
+             unit.refy_internal[0] = 16 * 256;
+             for (int phase = 0; phase < 8; ++phase) {
++                layer.origin_offset_x = phase % 2;
+                 unit.refx_internal[0] = (direction < 0 ? width + phase : phase) * 256;
+                 decode_extended_line(unit, 0, 2, 0, palette.data(), view, line,
+                                      0, width, nullptr, &terrain, true, crop);
+@@ -860,33 +871,23 @@
+                     return (unit.refx_internal[0] + direction * x * 256) >> 11;
+                 };
+                 for (int x = crop; x < width - crop; ++x) {
+-                    const bool margin = x < edge || x >= width - edge ||
+-                        tile_x(x) == tile_x(edge - 1) || tile_x(x) == tile_x(width - edge);
+-                    if (line.color[x] != (margin ? authored_color : live_color))
+-                        return false;
++                    const int tile = tile_x(x);
++                    const auto expected = tile < layer.uploaded_columns ? live_color :
++                        ((tile + layer.origin_offset_x) & 1) ? alternate_color : authored_color;
++                    if (line.color[x] != expected) return false;
+                 }
+             }
+         }
+     }
+ 
+-    // With horizontal mosaic and vertical shear, a cell sampled in a
+-    // margin on one scanline can appear inside the aperture on another.
+-    unit.bgcnt[2] |= 0x0040u;
+-    unit.bg_mosaic_x = 2;
+-    unit.bg_mosaic_y = 1;
++    // Stale rows must use the stage map even at the center of the screen.
+     unit.pa[0] = 384;
+-    unit.pb[0] = -64;
+-    for (const int y : {0, 191}) {
+-        unit.refx_internal[0] = 63 * 256 + y * unit.pb[0];
+-        decode_extended_line(unit, 0, 2, y, palette.data(), view, line,
+-                             0, 384, nullptr, &terrain, true, 21);
+-        const int outer_pixel = y == 0 ? 62 : 97;
+-        const int inner_pixel = y == 0 ? 185 : 220;
+-        if (line.color[outer_pixel] != authored_color || line.color[inner_pixel] != live_color)
+-            return false;
+-    }
+-    unit.bgcnt[2] &= ~0x0040u;
+-    unit.pb[0] = 0;
++    unit.refx_internal[0] = 0;
++    unit.refy_internal[0] = 24 * 256;
++    layer.origin_offset_x = 0;
++    decode_extended_line(unit, 0, 2, 0, palette.data(), view, line,
++                         0, 384, nullptr, &terrain, true, 21);
++    if (line.color[192] != authored_color) return false;
+ 
+     // Zone map uses the same seam with its unscaled, centered coordinates.
+     unit.pa[0] = 256;
+@@ -900,6 +901,17 @@
+     // Original mode reads the unmodified VRAM entry through both edges.
+     decode_extended_line(unit, 0, 2, 0, palette.data(), view, line);
+     return line.color[0] == live_color && line.color[255] == live_color;
++}
++
++bool test_sonic_wide_terrain_upload_dimensions() {
++    return sonic_uploaded_tiles(342, 0) == 44 &&
++           sonic_uploaded_tiles(343, 0) == 44 &&
++           sonic_uploaded_tiles(345, 0) == 45 &&
++           sonic_uploaded_tiles(512, 0) == 64 &&
++           sonic_uploaded_tiles(512, 7) == 57 &&
++           sonic_uploaded_tiles(512, -1) == 57 &&
++           sonic_uploaded_tiles(192, 7) == 25 &&
++           sonic_uploaded_tiles(0, 0) == 0;
+ }
+ 
+ int main() {
+@@ -920,5 +932,6 @@
+     if (!test_sonic_wide_terrain_margin()) return 15;
+     if (!test_sonic_lcdc_bitmap_center_fill()) return 16;
+     if (!test_sonic_wide_affine_tile_sources()) return 17;
++    if (!test_sonic_wide_terrain_upload_dimensions()) return 18;
+     return 0;
+ }

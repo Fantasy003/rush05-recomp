@@ -8,23 +8,24 @@ struct RuntimeMenuState {
     std::function<bool(const SonicPcPreferences&)> apply_display;
     std::function<bool()> supports_high_refresh;
     std::function<bool(int, int)> apply_internal_resolution;
+    std::function<bool(bool)> apply_vsync;
     std::vector<RecompRuntimeUiItem> items;
     std::string settings_path;
     RecompRuntimeUi* ui = nullptr;
     int capture_kind = 0;
     unsigned capture_action = 0;
     bool capture_menu_control = false;
-    bool game_language_changed = false;
     bool frame_rate_changed = false;
-    bool dual_monitors_changed = false;
     bool battle_changed = false;
-    bool presentation_changed = false;
+    bool restart_required = false;
+    bool separate = false;
+    bool scaled_raster_available = true;
 };
 RuntimeMenuState* g_sonic_menu = nullptr;
 const char* sonic_text(const char* english, const char* spanish) {
     return g_sonic_pc.menu_language == 1 ? spanish : english;
 }
-enum SonicMenuSection { Display, Keyboard, Gamepad, MenuKeyboard, MenuGamepad, Languages, Gameplay, BattlePlay, System, SectionCount };
+enum SonicMenuSection { Display, Keyboard, Gamepad, MenuKeyboard, MenuGamepad, Languages, Gameplay, BattlePlay, Audio, System, SectionCount };
 char g_sonic_sections[SectionCount][24]{};
 char g_sonic_subtitle[24]{};
 char g_sonic_menu_help[48]{};
@@ -67,6 +68,8 @@ const char* kSonicInternalResolutions[kSonicRasterHeights.size()] = {
     nullptr, "240p", "480p", "560p", "720p", "1080p", "1440p", "2160p"
 };
 const char* kSonicFilters[3]{};
+const char* kSonicRendererBackends[3]{};
+const char* kSonicAudioOutputs[2]{};
 const char* kSonicBorders[3]{};
 const char* const kSonicLanguages[] = {"English", "Espanol"};
 const char* kSonicOffOnChoices[2]{};
@@ -76,8 +79,7 @@ const char* const kSonicCameraFovChoices[] = {
 static_assert(std::size(kSonicCameraFovChoices) == kSonicCameraFovMaxChoice + 1);
 const char* kSonicBattleRoles[3]{};
 
-// The renderer allocates its scanout width once at startup. The menu can
-// save another aspect for the next launch without changing this session.
+// The display callback advances this after applying the window and raster.
 int g_sonic_active_aspect_mode = 0;
 
 void sonic_pc_window_pixels(int& width, int& height, bool separate = false) {
@@ -85,14 +87,14 @@ void sonic_pc_window_pixels(int& width, int& height, bool separate = false) {
         {1280,720},{1600,900},{1920,1080},{2560,1440},{3840,2160}};
     width = sizes[g_sonic_pc.resolution][0];
     height = sizes[g_sonic_pc.resolution][1];
+    if (width) return;
     if (g_sonic_pc.screen_mode && !separate) {
         const auto aspect = kSonicAspectRatios[g_sonic_active_aspect_mode];
-        if (!height) height = g_sonic_active_aspect_mode == 0 ? 576 : 720;
+        height = g_sonic_active_aspect_mode == 0 ? 576 : 720;
         height -= height % aspect.height;
         width = height * aspect.width / aspect.height;
         return;
     }
-    if (width) return;
     const int gap = separate ? 0 : kSonicLcdGaps[g_sonic_pc.lcd_gap];
     const bool side_by_side = !separate && g_sonic_pc.lcd_layout == 2;
     width = 2 * (side_by_side ? 2 * kScreenWidth + gap : kScreenWidth);
@@ -147,7 +149,7 @@ std::vector<RecompRuntimeUiItem> sonic_build_menu_items() {
         sonic_text("Gamepad","Mando"), sonic_text("PC menu keys","Teclas del menu PC"),
         sonic_text("PC menu pad","Mando del menu PC"), sonic_text("Languages","Idiomas"),
         sonic_text("Gameplay","Jugabilidad"),
-        sonic_text("Battle Play","Modo batalla"),
+        sonic_text("Battle Play","Modo batalla"), sonic_text("Audio","Audio"),
         sonic_text("System","Sistema")
     };
     for (unsigned i = 0; i < SectionCount; ++i)
@@ -166,6 +168,11 @@ std::vector<RecompRuntimeUiItem> sonic_build_menu_items() {
     kSonicFilters[0] = sonic_text("Sharp","Nitido");
     kSonicFilters[1] = sonic_text("Soft","Suave");
     kSonicFilters[2] = sonic_text("Smooth edges","Bordes suaves");
+    kSonicRendererBackends[0] = "Auto";
+    kSonicRendererBackends[1] = "Software";
+    kSonicRendererBackends[2] = "OpenGL 4.3";
+    kSonicAudioOutputs[0] = sonic_text("Stereo","Estereo");
+    kSonicAudioOutputs[1] = "Mono";
     kSonicBorders[0] = sonic_text("Original","Original");
     kSonicBorders[1] = sonic_text("Black","Negro");
     kSonicBorders[2] = sonic_text("Graphite","Grafito");
@@ -193,8 +200,11 @@ std::vector<RecompRuntimeUiItem> sonic_build_menu_items() {
     choice("sonic.resolution", Display, sonic_text("Resolution","Resolucion"),
            sonic_text("Borderless uses desktop resolution.","Sin bordes usa la del escritorio."), kSonicResolutions);
     choice("sonic.internal_resolution", Display, sonic_text("Internal resolution","Resolucion interna"),
-           sonic_text("3D rendering. Higher settings need a faster GPU.",
-                      "Render 3D. Los valores altos requieren mas GPU."), kSonicInternalResolutions);
+           sonic_text("3D rendering resolution. Requires OpenGL 4.3.",
+                      "Resolucion 3D. Requiere OpenGL 4.3."), kSonicInternalResolutions);
+    choice("sonic.renderer_backend", Display, sonic_text("3D renderer","Motor 3D"),
+           sonic_text("OpenGL uses software if unavailable. Reopen game.",
+                      "OpenGL usa software si no esta disponible. Reabre."), kSonicRendererBackends);
     choice("sonic.hd_textures", Display, sonic_text("HD Textures","Texturas HD"),
            sonic_text("4x 3D textures at 720p or higher. Reopen game.",
                       "Texturas 3D x4 a 720p o superior. Volve a abrir."), kSonicOffOnChoices);
@@ -203,9 +213,11 @@ std::vector<RecompRuntimeUiItem> sonic_build_menu_items() {
     choice("sonic.border", Display, sonic_text("Screen frame","Marco"),
            sonic_text("Uniform frame around the DS image.","Marco uniforme para la imagen."), kSonicBorders);
     choice("sonic.aspect_mode", Display, sonic_text("Aspect","Proporcion"),
-           sonic_text("Wider play area in Single Screen. Reopen game.","Area de juego mas ancha en una pantalla. Volve a abrir."), kSonicAspectModes);
+           sonic_text("Widescreen and Ultrawide enable Single Screen.","Pantalla ancha y ultrapanoramica activan una pantalla."), kSonicAspectModes);
     choice("sonic.frame_rate", Display, sonic_text("Frame rate","FPS"),
            sonic_text("High FPS needs a matching display refresh rate.","Los FPS altos requieren un monitor compatible."), kSonicFrameRates);
+    choice("sonic.vsync", Display, "V-Sync",
+           sonic_text("Sync window updates to the display refresh.","Sincroniza la ventana con el monitor."), kSonicOffOnChoices);
     choice("sonic.dual_monitors", Display, sonic_text("Dual monitors","Dos monitores"),
            sonic_text("One DS screen per monitor. Reopen game.","Una LCD por monitor. Volve a abrir."),
            kSonicOffOnChoices);
@@ -226,15 +238,6 @@ std::vector<RecompRuntimeUiItem> sonic_build_menu_items() {
         action(g_sonic_key_ids[i], Keyboard, g_sonic_key_labels[i],
                sonic_text("Confirm, then press a key.","Acepta y pulsa una tecla."));
     }
-    kSonicLayoutLabels[0] = "Auto";
-    kSonicLayoutLabels[1] = sonic_text("Stacked","Vertical");
-    kSonicLayoutLabels[2] = sonic_text("Side by side","Horizontal");
-    choice("sonic.lcd_layout", Display, sonic_text("LCD layout","Pantallas"),
-           sonic_text("Layout when both LCDs share a window.","Orden de ambas LCD en una ventana."), kSonicLayoutLabels);
-    choice("sonic.lcd_gap", Display, sonic_text("LCD gap","Espacio LCD"),
-           sonic_text("Distance between the two LCDs.","Distancia entre ambas LCD."), kSonicGapLabels);
-    choice("sonic.hud_inset", Display, sonic_text("HUD inset","Margen HUD"),
-           sonic_text("Left margin for rings, boost and lives in wide play.","Margen de anillos, impulso y vidas."), kSonicHudInsetLabels);
     for (unsigned i : kSonicGameplayOrder) {
         std::snprintf(g_sonic_pad_ids[i],sizeof(g_sonic_pad_ids[i]),"sonic.pad.%u",i);
         action(g_sonic_pad_ids[i], Gamepad, g_sonic_pad_labels[i],
@@ -279,6 +282,12 @@ std::vector<RecompRuntimeUiItem> sonic_build_menu_items() {
     items.push_back({"sonic.battle_peer_ip", g_sonic_sections[BattlePlay],
         sonic_text("Friend's IPv4","IPv4 de tu amigo"), sonic_text("Peer's LAN or VPN address.","Direccion LAN o VPN del otro jugador."),
         RECOMP_RUNTIME_UI_TEXT, 0, 15, 0, nullptr, 0, nullptr});
+    choice("sonic.audio_output", Audio, sonic_text("Audio output","Salida de audio"),
+           sonic_text("Keep stereo or mix both channels to mono.","Mantiene estereo o mezcla ambos canales en mono."), kSonicAudioOutputs);
+    items.push_back({"sonic.audio_volume", g_sonic_sections[Audio],
+        sonic_text("Master volume (%)","Volumen general (%)"),
+        sonic_text("0 mutes all game audio.","0 silencia todo el audio del juego."),
+        RECOMP_RUNTIME_UI_INT, 0, kSonicMaxVolume, 5, nullptr, 0, nullptr});
     action("sonic.reset_controls",System,sonic_text("Reset controls","Restablecer controles"),
            sonic_text("Restore the default controls.","Recupera los controles originales."));
     action(kRuntimeResumeKey,System,sonic_text("Resume","Reanudar"),
@@ -303,6 +312,10 @@ int* sonic_menu_preference(const char* key) {
     if (std::strcmp(key,"sonic.lcd_layout")==0) return &g_sonic_pc.lcd_layout;
     if (std::strcmp(key,"sonic.lcd_gap")==0) return &g_sonic_pc.lcd_gap;
     if (std::strcmp(key,"sonic.frame_rate")==0) return &g_sonic_pc.frame_rate;
+    if (std::strcmp(key,"sonic.vsync")==0) return &g_sonic_pc.vsync;
+    if (std::strcmp(key,"sonic.renderer_backend")==0) return &g_sonic_pc.renderer_backend;
+    if (std::strcmp(key,"sonic.audio_output")==0) return &g_sonic_pc.audio_output;
+    if (std::strcmp(key,"sonic.audio_volume")==0) return &g_sonic_pc.audio_volume;
     if (std::strcmp(key,"sonic.dual_monitors")==0) return &g_sonic_pc.dual_monitors;
     if (std::strcmp(key,"sonic.dual_monitors_inverted")==0) return &g_sonic_pc.dual_monitors_inverted;
     if (std::strcmp(key,"sonic.performance_governor")==0) return &g_sonic_pc.performance_governor;
@@ -328,6 +341,15 @@ int runtime_menu_set_value(void* context,const RecompRuntimeUiItem* item,int val
         !runtime_menu_is_enabled(context, item)) return 0;
     int* preference = sonic_menu_preference(item->key);
     if (!preference) return 0;
+    if (preference == &g_sonic_pc.vsync) {
+        if (!state->apply_vsync || !state->apply_vsync(value != 0)) {
+            if (state->ui) recomp_runtime_ui_set_status(state->ui,
+                sonic_text("V-Sync unavailable on this display.", "V-Sync no disponible en esta pantalla."));
+            return 0;
+        }
+        *preference = value;
+        return 1;
+    }
     const auto previous = g_sonic_pc;
     if (preference == &g_sonic_pc.internal_resolution && value != *preference) {
         if (!state->apply_internal_resolution ||
@@ -341,18 +363,21 @@ int runtime_menu_set_value(void* context,const RecompRuntimeUiItem* item,int val
         return 1;
     }
     *preference = value;
-    if (preference == &g_sonic_pc.hud_inset || preference == &g_sonic_pc.performance_governor ||
+    if (preference == &g_sonic_pc.aspect_mode && value != 0)
+        g_sonic_pc.screen_mode = 1;
+    if (preference == &g_sonic_pc.screen_mode && value == 0)
+        g_sonic_pc.aspect_mode = 0;
+    if (preference == &g_sonic_pc.hud_inset ||
+        preference == &g_sonic_pc.audio_output || preference == &g_sonic_pc.audio_volume ||
         preference == &g_sonic_pc.trick_button_jumps ||
         preference == &g_sonic_pc.continuous_camera ||
         preference == &g_sonic_pc.centralize_camera ||
         preference == &g_sonic_pc.camera_fov ||
         preference == &g_sonic_pc.dual_monitors_inverted) return 1;
-    if (preference == &g_sonic_pc.aspect_mode || preference == &g_sonic_pc.hd_textures) {
-        state->presentation_changed = true;
-        return 1;
-    }
-    if (preference == &g_sonic_pc.dual_monitors) {
-        state->dual_monitors_changed = true;
+    if (preference == &g_sonic_pc.hd_textures || preference == &g_sonic_pc.dual_monitors ||
+        preference == &g_sonic_pc.game_language || preference == &g_sonic_pc.renderer_backend ||
+        preference == &g_sonic_pc.performance_governor) {
+        state->restart_required = true;
         return 1;
     }
     if (preference == &g_sonic_pc.battle_role) {
@@ -368,10 +393,6 @@ int runtime_menu_set_value(void* context,const RecompRuntimeUiItem* item,int val
         // remain valid and the selected row stays where it is.
         const auto translated = sonic_build_menu_items();
         std::copy(translated.begin(), translated.end(), state->items.begin());
-        return 1;
-    }
-    if (preference == &g_sonic_pc.game_language) {
-        state->game_language_changed = true;
         return 1;
     }
     if (state->apply_display && !state->apply_display(previous)) {
@@ -477,7 +498,17 @@ int runtime_menu_run_action(void* context,const RecompRuntimeUiItem* item) {
     }
     return 0;
 }
-int runtime_menu_is_enabled(void*,const RecompRuntimeUiItem* item) {
+int runtime_menu_is_enabled(void* context,const RecompRuntimeUiItem* item) {
+    const auto* state = static_cast<RuntimeMenuState*>(context);
+    if (std::strcmp(item->key, "sonic.aspect_mode") == 0)
+        return !state || !state->separate;
+    if (std::strcmp(item->key, "sonic.resolution") == 0)
+        return g_sonic_pc.window_mode != 2 &&
+            !(g_sonic_pc.window_mode == 1 && state && state->separate);
+    if (std::strcmp(item->key, "sonic.internal_resolution") == 0)
+        return !state || state->scaled_raster_available;
+    if (std::strcmp(item->key, "sonic.vsync") == 0)
+        return state && static_cast<bool>(state->apply_vsync);
     if (std::strcmp(item->key, "sonic.dual_monitors_inverted") == 0)
         return g_sonic_pc.dual_monitors;
     if (std::strcmp(item->key, "sonic.centralize_camera") == 0)
@@ -488,15 +519,12 @@ int runtime_menu_is_enabled(void*,const RecompRuntimeUiItem* item) {
 }
 void runtime_menu_save(void* context) {
     auto* state=static_cast<RuntimeMenuState*>(context);if(!state)return;
-    const bool restart_notice = state->game_language_changed || state->dual_monitors_changed ||
-                                state->presentation_changed;
-    state->presentation_changed = false;
+    const bool restart_notice = state->restart_required;
+    state->restart_required = false;
     const bool battle_notice = state->battle_changed;
     const bool refresh_notice = state->frame_rate_changed && g_sonic_pc.frame_rate >= 2 &&
                                 state->supports_high_refresh && !state->supports_high_refresh();
-    state->game_language_changed = false;
     state->frame_rate_changed = false;
-    state->dual_monitors_changed = false;
     state->battle_changed = false;
     const bool saved = sonic_pc_save(state->settings_path);
     if (!state->ui) return;

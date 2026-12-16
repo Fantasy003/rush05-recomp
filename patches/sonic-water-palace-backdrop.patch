@@ -1,0 +1,93 @@
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -232,6 +232,7 @@
+     };
+     std::array<Layer, 2> layers;
+     SonicStageOrigin origin;
++    bool fit_water_palace_backdrop = false;
+ };
+ SonicStageTerrain g_sonic_stage_terrain[2];
+ 
+@@ -1508,7 +1509,17 @@
+         // center so parallax features retain their scale and position.
+         if (terrain && bg == 1 && kind == BgKind::Text && (u.bgcnt[bg] & 0xc000u) == 0xc000u) {
+             span[i] = true;
+-            decode_text_line(u, engine, bg, y, palette, vram, bg_lines[i], -overscan, width);
++            auto& line = bg_lines[i];
++            if (terrain->fit_water_palace_backdrop && visible_width > 256) {
++                // Water Palace has a fixed-width skyline within the wrapping map.
++                // Fit the complete live scanline to the visible canvas. Writing
++                // backwards preserves the source pixels during expansion.
++                decode_text_line(u, engine, bg, y, palette, vram, line);
++                for (int x = visible_width - 1; x >= 0; --x)
++                    line.color[crop + x] = line.color[x * 256 / visible_width];
++            } else {
++                decode_text_line(u, engine, bg, y, palette, vram, line, -overscan, width);
++            }
+             continue;
+         }
+         if (reuse_backgrounds) continue;
+@@ -2409,6 +2420,9 @@
+     }
+     ++g_sonic_stage_diag_frame;
+     out.origin = {};
++    std::array<uint8_t, 2> stage_and_act{};
++    out.fit_water_palace_backdrop =
++        copy(0x022c457cu, stage_and_act) && stage_and_act[0] == 1 && stage_and_act[1] < 2;
+     uint32_t stream_flags = 0;
+     if (!copy(camera, stream_flags) || !copy(camera + 0x130u, maps) ||
+         !copy(camera + 0x10eu, stage_extent))
+--- a/runner/tests/gpu2d_window_test.cpp
++++ b/runner/tests/gpu2d_window_test.cpp
+@@ -1262,6 +1262,43 @@
+     return wide.color[0] == 0 && wide.color[7] == 0 && wide.color[9] == 0x8001;
+ }
+ 
++bool test_sonic_water_palace_backdrop_fits_visible_canvas() {
++    constexpr int raster_width = 384, visible_width = 342;
++    constexpr int crop = (raster_width - visible_width) / 2;
++    std::array<uint8_t, 0x4000> map{}, characters{};
++    std::array<uint8_t, 0x400> palette{}, oam{};
++    NdsVramRendererView view{};
++    view.bg[0] = map.data();
++    view.bg[1] = characters.data();
++    for (int tile = 0; tile < 32; ++tile) {
++        const uint8_t index = tile < 16 ? 1 : 2;
++        map[tile * 2] = index;
++        map[0x800 + tile * 2] = index;
++    }
++    std::fill_n(characters.begin() + 32, 32, 0x11);
++    std::fill_n(characters.begin() + 64, 32, 0x22);
++    write16(palette, 2, 0x7c00);
++    write16(palette, 4, 0x03e0);
++    Unit unit{};
++    unit.dispcnt = 0x0200;
++    unit.bgcnt[1] = 0xc004;
++    unit.bgx[1] = 8;
++    SonicStageTerrain terrain{};
++    terrain.fit_water_palace_backdrop = true;
++    BgLine native{};
++    decode_text_line(unit, 0, 1, 0, palette.data(), view, native);
++    std::array<uint32_t, raster_width> result{};
++    compose_line6(0, 0, unit, palette.data(), oam.data(), view,
++                  nullptr, false, result.data(), g_inline_scratch, nullptr,
++                  nullptr, 0, raster_width, false, NdsSonicPanorama::None,
++                  false, visible_width, nullptr, &terrain);
++    for (int x = 0; x < visible_width; ++x) {
++        const uint16_t expected = native.color[x * 256 / visible_width] & 0x7fffu;
++        if (result[crop + x] != rgb6(expected)) return false;
++    }
++    return native.color[0] != native.color[245];
++}
++
+ bool test_sonic_wide_affine_obj_samples_fractional_columns() {
+     std::array<uint8_t, 0x4000> characters{};
+     std::array<uint8_t, 0x400> palette{}, oam{};
+@@ -1308,6 +1345,7 @@
+     if (!test_sonic_wide_late_upload_repair()) return 19;
+     if (!test_sonic_wide_rebases_late_plane()) return 20;
+     if (!test_sonic_wide_parallax_uses_native_scale()) return 21;
++    if (!test_sonic_water_palace_backdrop_fits_visible_canvas()) return 29;
+     if (!test_sonic_wide_known_map_preserves_live_tiles_and_bounds()) return 22;
+     if (!test_sonic_wide_affine_obj_samples_fractional_columns()) return 23;
+     if (!test_sonic_wide_stage_frame_with_late_affine_registers()) return 25;

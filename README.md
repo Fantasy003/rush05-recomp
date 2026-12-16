@@ -30,7 +30,9 @@ with the original sections and controls. Press **Esc** to return to Options.
 **HD Textures** locally scales decoded 3D textures by 4× with xBR and uses a
 720p minimum 3D raster when OpenGL 4.3 compute is available. **Widescreen**
 (16:9) and **Ultrawide** (21:9) show more of the stage in Single Screen mode.
-Changing HD Textures or Aspect takes effect after restarting the game. The
+Aspect can be changed from PC Settings. Choosing Widescreen or Ultrawide
+enables Single Screen. Choosing Both Screens restores Original. HD Textures
+takes effect after restarting the game. The
 wider camera caps the combined aspect and FOV at a 512-pixel world span to
 fit the stage tile maps. **Original** uses 4:3 in Single Screen mode. Menus
 and results preserve the proportions of their original art on the selected canvas.

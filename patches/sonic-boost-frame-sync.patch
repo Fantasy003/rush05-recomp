@@ -1,0 +1,230 @@
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -185,7 +185,7 @@
+     bool valid = false;
+     int phase_x = 0, phase_y = 0;
+ };
+-SonicStageOrigin g_sonic_stage_origin;
++SonicStageOrigin g_sonic_stage_origin, g_sonic_previous_stage_origin;
+ uint64_t g_sonic_stage_diag_frame = 0;
+ 
+ // Stage tile uploads use a 64-cell square cut out of 8x8 metatiles.
+@@ -204,6 +204,8 @@
+         std::array<uint16_t, columns * rows> entries{};
+         std::array<uint64_t, dma_tiles> stale_columns{};
+         Upload stale_vram{};
++        Upload frame_vram{};
++        int frame_pa = 0, frame_pd = 0;
+         bool matches_vram = false;
+         bool streamer_map = false;
+         bool has_stale = false;
+@@ -892,14 +894,22 @@
+                         stage_layer->map_base != map_base))
+         stage_layer = nullptr;
+     const bool resample = scale_stage && mosaic_width == 1;
+-    if (resample && stage_layer && stage_layer->streamer_map && terrain->origin.valid &&
++    const bool frame_transform = resample && stage_layer && stage_layer->frame_pa;
++    if (frame_transform) {
++        // The guest publishes the affine registers after the camera
++        // callback. The camera, upload and world-space sample must use
++        // one frame even when that callback runs during visible scanout.
++        line_x = terrain->origin.phase_x;
++        line_y = terrain->origin.phase_y + y * stage_layer->frame_pd;
++    } else if (resample && stage_layer && stage_layer->streamer_map && terrain->origin.valid &&
+         !u.pb[affine] && !u.pc[affine] &&
+         u.pa[affine] == terrain->origin.pixel_width && u.pd[affine] == terrain->origin.pixel_height) {
+         line_x += sonic_stage_phase_correction(terrain->origin.phase_x, u.refx[affine]);
+         line_y += sonic_stage_phase_correction(terrain->origin.phase_y, u.refy[affine]);
+     }
+-    const int64_t step_x = resample ? sonic_affine_step(u.pa[affine], width) : 0;
+-    const int64_t step_y = resample ? sonic_affine_step(u.pc[affine], width) : 0;
++    const int64_t step_x = resample
++        ? sonic_affine_step(frame_transform ? stage_layer->frame_pa : u.pa[affine], width) : 0;
++    const int64_t step_y = resample && !frame_transform ? sonic_affine_step(u.pc[affine], width) : 0;
+     int64_t scaled_x = int64_t{line_x} * kSonicAffineFraction + step_x * stage_crop;
+     int64_t scaled_y = int64_t{line_y} * kSonicAffineFraction + step_y * stage_crop;
+     const auto sample_column = [&](int x) {
+@@ -961,7 +971,8 @@
+                     live_x < stage_layer->uploaded_columns && live_y < stage_layer->uploaded_rows &&
+                     (!stage_layer->has_stale || !stage_layer->stale(live_x, live_y))) {
+                     const int index = live_y * SonicStageTerrain::dma_tiles + live_x;
+-                    cached_tile = bg_view16(vram, engine, map_base + index * 2u);
++                    cached_tile = frame_transform ? stage_layer->frame_vram[index]
++                        : bg_view16(vram, engine, map_base + index * 2u);
+                 } else {
+                     cached_present = stage_layer->contains(x_tile, y_tile);
+                     if (cached_present) cached_tile = stage_layer->tile(x_tile, y_tile);
+@@ -2318,6 +2329,40 @@
+     }
+ }
+ 
++bool sonic_stage_reference_matches(const SonicStageOrigin& origin, const Unit& unit, int plane) {
++    if (!origin.valid || unit.pa[plane] <= 0 || unit.pd[plane] <= 0) return false;
++    // The guest divides the whole-pixel camera phase by its scale, truncates
++    // to screen pixels, then multiplies back while setting the affine origin.
++    const auto guest_reference = [](int phase, int coefficient) {
++        return (phase & ~255) / coefficient * coefficient;
++    };
++    return unit.refx[plane] == guest_reference(origin.phase_x, unit.pa[plane]) &&
++           unit.refy[plane] == guest_reference(origin.phase_y, unit.pd[plane]);
++}
++
++void latch_sonic_stage_plane(SonicStageTerrain::Layer& layer, const SonicStageOrigin& origin,
++                            const SonicStageOrigin& previous, const Unit& unit, int plane,
++                            const NdsVramRendererView& vram) {
++    if (!layer.streamer_map || (unit.bgcnt[plane + 2] & 0x0040u) ||
++        unit.pb[plane] || unit.pc[plane] || unit.pa[plane] != origin.pixel_width ||
++        unit.pd[plane] != origin.pixel_height ||
++        (!sonic_stage_reference_matches(origin, unit, plane) &&
++         !sonic_stage_reference_matches(previous, unit, plane)))
++        return;
++
++    layer.frame_pa = unit.pa[plane];
++    layer.frame_pd = unit.pd[plane];
++    // Stage tilemaps occupy one half of a 16 KiB BG block. Snapshot live
++    // indices only. Palette and character data still follow the scanline.
++    if (const uint8_t* map = vram.bg[layer.map_base >> 14u]) {
++        std::memcpy(layer.frame_vram.data(), map + (layer.map_base & 0x3fffu),
++                    sizeof(layer.frame_vram));
++    } else {
++        for (size_t i = 0; i < layer.frame_vram.size(); ++i)
++            layer.frame_vram[i] = bg_view16(vram, 0, layer.map_base + i * 2u);
++    }
++}
++
+ void snapshot_sonic_stage_terrain(SonicStageTerrain& out, const SonicStageTerrain& previous,
+                                   const Unit& unit, const NdsVramRendererView& vram,
+                                   int raster_width) {
+@@ -2333,6 +2378,7 @@
+         layer.matches_vram = false;
+         layer.has_stale = false;
+         layer.streamer_map = false;
++        layer.frame_pa = 0;
+     }
+     ++g_sonic_stage_diag_frame;
+     out.origin = {};
+@@ -2443,6 +2489,12 @@
+         if (!current.columns || !current.rows) continue;
+         const auto& prior = previous.layers[plane];
+         const bool same_plane = prior.map_base == map_base && prior.layout == layout && prior.atlas == atlas;
++        // A previous streamer call can occur after line zero and therefore
++        // differ from the previous display snapshot.
++        const auto prior_origin = same_plane
++            ? (g_sonic_previous_stage_origin.valid ? g_sonic_previous_stage_origin : previous.origin)
++            : SonicStageOrigin{};
++        latch_sonic_stage_plane(layer, origin, prior_origin, unit, plane, vram);
+         SonicTerrainUploads uploads{current};
+         const auto add_candidate = [&](size_t slot, SonicTerrainUpload candidate) {
+             if ((candidate.dx || candidate.dy) &&
+@@ -2450,10 +2502,11 @@
+                 std::abs(candidate.dy) <= SonicStageTerrain::before_y)
+                 uploads[slot] = candidate;
+         };
+-        if (origin.valid && previous.origin.valid && same_plane) {
+-            add_candidate(1, upload_at(previous.origin, stage_right, stage_bottom));
++        if (origin.valid && prior_origin.valid) {
++            add_candidate(1, upload_at(prior_origin, stage_right, stage_bottom));
+             // A pending upload can stay resident through multiple camera steps.
+-            if (prior.matches_vram && (prior.origin_offset_x || prior.origin_offset_y))
++            if (prior.matches_vram && (prior.origin_offset_x || prior.origin_offset_y) &&
++                (prior.first_x != prior_origin.x || prior.first_y != prior_origin.y))
+                 add_candidate(2, {prior.first_x - first_x, prior.first_y - first_y,
+                                   prior.uploaded_columns, prior.uploaded_rows});
+         }
+@@ -3165,6 +3218,7 @@
+     for (auto& frame : g_wide_3d_attr_frame) frame.fill(0u);
+     g_wide_3d_width.fill(0u);
+     g_sonic_stage_origin = {};
++    g_sonic_previous_stage_origin = {};
+     for (auto& frame : g_sonic_stage_terrain) {
+         frame.origin = {};
+         for (auto& layer : frame.layers) {
+@@ -3319,6 +3373,7 @@
+     for (auto& frame : g_wide_3d_attr_frame) frame.fill(0u);
+     g_wide_3d_width.fill(0u);
+     g_sonic_stage_origin = {};
++    g_sonic_previous_stage_origin = {};
+     for (auto& frame : g_sonic_stage_terrain) {
+         frame.origin = {};
+         for (auto& layer : frame.layers) {
+@@ -4008,10 +4063,12 @@
+ 
+ void nds_gpu2d_clear_sonic_stage_origin() {
+     g_sonic_stage_origin = {};
++    g_sonic_previous_stage_origin = {};
+ }
+ 
+ void nds_gpu2d_latch_sonic_stage_origin(int world_x, int world_y, int pixel_width, int pixel_height) {
+     constexpr int tile_fixed = SonicStageTerrain::tile_pixels * 256;
++    g_sonic_previous_stage_origin = g_sonic_stage_origin;
+     g_sonic_stage_origin = {world_x >> 11, world_y >> 11, pixel_width, pixel_height, true,
+                             world_x & (tile_fixed - 1), world_y & (tile_fixed - 1)};
+ }
+--- a/runner/tests/gpu2d_window_test.cpp
++++ b/runner/tests/gpu2d_window_test.cpp
+@@ -1090,6 +1090,58 @@
+     return true;
+ }
+ 
++bool test_sonic_wide_stage_frame_with_late_affine_registers() {
++    std::array<uint8_t, 0x4000> map{}, characters{};
++    std::array<uint8_t, 0x400> palette{};
++    NdsVramRendererView view{};
++    view.bg[0] = map.data();
++    view.bg[4] = characters.data();
++    for (int row = 0; row < 8; ++row) {
++        std::fill_n(characters.data() + 64 + row * 8, 8, static_cast<uint8_t>(1 + row));
++        write16(palette, 2 + row * 2, static_cast<uint16_t>(1 + row));
++    }
++    std::fill_n(characters.data() + 128, 64, 9);
++    write16(palette, 18, 9);
++
++    SonicStageTerrain terrain{};
++    terrain.origin = {641, 242, 511, 340, true, 3, 1873};
++    const SonicStageOrigin previous{640, 243, 511, 340, true, 1505, 453};
++    auto& layer = terrain.layers[0];
++    layer.streamer_map = true;
++    layer.uploaded_columns = 64;
++    layer.uploaded_rows = 44;
++    layer.origin_offset_y = 1;
++    layer.entries.fill(1);
++    map[0] = 1;
++    map[64 * 2] = 1;
++    Unit unit{};
++    unit.bgcnt[2] = 0x8010;
++    unit.pa[0] = 511;
++    unit.pd[0] = 340;
++    unit.refx_internal[0] = unit.refx[0] = 1022;
++    unit.refy_internal[0] = unit.refy[0] = 0;
++    latch_sonic_stage_plane(layer, terrain.origin, previous, unit, 0, view);
++    if (layer.frame_pa != 511 || layer.frame_pd != 340) return false;
++
++    // Upload and reference updates during visible scanout must not split
++    // the frame. The old resident map still starts one tile row below it.
++    map[0] = 2;
++    unit.refx_internal[0] = unit.refx[0] = 0;
++    unit.refy_internal[0] = unit.refy[0] = 1700;
++    BgLine wide{}, native{};
++    decode_extended_line(unit, 0, 2, 1, palette.data(), view, wide,
++                         0, 384, nullptr, &terrain, true);
++    decode_extended_line(unit, 0, 2, 1, palette.data(), view, native);
++    if (wide.color[0] != 0x8001 || native.color[0] != 0x8009) return false;
++
++    // A map using an unrelated affine effect still follows its guest
++    // scanline transform, even if its tiles share an address.
++    layer.frame_pa = 0;
++    unit.refy[0] = 8000;
++    latch_sonic_stage_plane(layer, terrain.origin, previous, unit, 0, view);
++    return layer.frame_pa == 0;
++}
++
+ bool test_sonic_wide_known_map_preserves_live_tiles_and_bounds() {
+     std::array<uint8_t, 0x4000> map{}, characters{};
+     std::array<uint8_t, 0x400> palette{};
+@@ -1179,5 +1231,6 @@
+     if (!test_sonic_wide_parallax_uses_native_scale()) return 21;
+     if (!test_sonic_wide_known_map_preserves_live_tiles_and_bounds()) return 22;
+     if (!test_sonic_wide_affine_obj_samples_fractional_columns()) return 23;
++    if (!test_sonic_wide_stage_frame_with_late_affine_registers()) return 25;
+     return 0;
+ }

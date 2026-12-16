@@ -46,6 +46,17 @@ bool sonic_pc_battle_ipv4(const std::string& value, uint32_t* address) {
     return true;
 }
 
+void sonic_pc_mix_audio(int16_t* samples, std::size_t frames, bool mono, int volume) {
+    if (!mono && volume == kSonicMaxVolume) return;
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        const int left = samples[2 * frame];
+        const int right = samples[2 * frame + 1];
+        const int middle = (left + right) / 2;
+        samples[2 * frame] = static_cast<int16_t>((mono ? middle : left) * volume / kSonicMaxVolume);
+        samples[2 * frame + 1] = static_cast<int16_t>((mono ? middle : right) * volume / kSonicMaxVolume);
+    }
+}
+
 static bool valid_key(int value) {
     return value > SDL_SCANCODE_UNKNOWN && value < SDL_SCANCODE_COUNT &&
         value != SDL_SCANCODE_ESCAPE && value != SDL_SCANCODE_TAB &&
@@ -80,8 +91,8 @@ void sonic_pc_load(const std::string& path) {
         bounded("screen_mode",1,g_sonic_pc.screen_mode);
         bounded("window_mode",2,g_sonic_pc.window_mode);
         bounded("resolution",8,g_sonic_pc.resolution);
-    bounded("internal_resolution", static_cast<int>(kSonicRasterHeights.size()) - 1,
-            g_sonic_pc.internal_resolution);
+        bounded("internal_resolution", static_cast<int>(kSonicRasterHeights.size()) - 1,
+                g_sonic_pc.internal_resolution);
         bounded("filter",2,g_sonic_pc.filter);
         bounded("border",2,g_sonic_pc.border);
         bounded("menu_language",1,g_sonic_pc.menu_language);
@@ -89,6 +100,10 @@ void sonic_pc_load(const std::string& path) {
         bounded("aspect_mode",static_cast<int>(kSonicAspectWidths.size()) - 1,g_sonic_pc.aspect_mode);
         bounded("hd_textures",1,g_sonic_pc.hd_textures);
         bounded("frame_rate",kSonicDisplayRates.size()-1,g_sonic_pc.frame_rate);
+        bounded("vsync",1,g_sonic_pc.vsync);
+        bounded("renderer_backend",2,g_sonic_pc.renderer_backend);
+        bounded("audio_output",1,g_sonic_pc.audio_output);
+        bounded("audio_volume",kSonicMaxVolume,g_sonic_pc.audio_volume);
         bounded("hud_inset",kSonicHudInsets.size()-1,g_sonic_pc.hud_inset);
         bounded("lcd_gap",kSonicLcdGaps.size()-1,g_sonic_pc.lcd_gap);
         bounded("lcd_layout",2,g_sonic_pc.lcd_layout);
@@ -126,7 +141,7 @@ bool sonic_pc_save(const std::string& path) {
             out << "version = 1\nscreen_mode = " << g_sonic_pc.screen_mode
                 << "\nwindow_mode = " << g_sonic_pc.window_mode
                 << "\nresolution = " << g_sonic_pc.resolution
-    << "\ninternal_resolution = " << g_sonic_pc.internal_resolution
+                << "\ninternal_resolution = " << g_sonic_pc.internal_resolution
                 << "\nfilter = " << g_sonic_pc.filter
                 << "\nborder = " << g_sonic_pc.border
                 << "\nmenu_language = " << g_sonic_pc.menu_language
@@ -137,6 +152,10 @@ bool sonic_pc_save(const std::string& path) {
                 << "\nlcd_gap = " << g_sonic_pc.lcd_gap
                 << "\nlcd_layout = " << g_sonic_pc.lcd_layout
                 << "\nframe_rate = " << g_sonic_pc.frame_rate
+                << "\nvsync = " << g_sonic_pc.vsync
+                << "\nrenderer_backend = " << g_sonic_pc.renderer_backend
+                << "\naudio_output = " << g_sonic_pc.audio_output
+                << "\naudio_volume = " << g_sonic_pc.audio_volume
                 << "\ndual_monitors = " << g_sonic_pc.dual_monitors
                 << "\ndual_monitors_inverted = " << g_sonic_pc.dual_monitors_inverted
                 << "\nperformance_governor = " << g_sonic_pc.performance_governor
@@ -156,7 +175,7 @@ bool sonic_pc_save(const std::string& path) {
             write_array("buttons",g_sonic_pc.buttons);
             write_array("menu_keys",g_sonic_pc.menu_keys);
             write_array("menu_buttons",g_sonic_pc.menu_buttons);
-            out.flush();
+            out.close();
             if (!out) return false;
         }
         return MoveFileExW(temporary.c_str(),destination.c_str(),
