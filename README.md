@@ -1,5 +1,7 @@
 # rush05-recomp
 
+[![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/2650-sonic-rush/)
+
 An unofficial, experimental static recompilation (hybrid) of the 2005 Nintendo DS game **Sonic Rush** for Windows x64, with an experimental Linux x64 build tested under Ubuntu WSL.
 
 > [!IMPORTANT]
