@@ -1,0 +1,205 @@
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -1229,6 +1229,7 @@
+     SDL_Renderer* renderers[2]{};
+     SDL_Texture* textures[2]{};
+     SDL_Texture* focus_panel{};
++    SDL_Texture* map_guide{};
+     std::vector<uint32_t> hd_2d_pixels;
+     SDL_Texture* menu_foreground{};
+     SDL_Texture* sample_targets[2]{};
+@@ -1329,6 +1330,8 @@
+ void destroy_presentation(FrontendPresentation& presentation) {
+     if (presentation.focus_panel) SDL_DestroyTexture(presentation.focus_panel);
+     presentation.focus_panel = nullptr;
++    if (presentation.map_guide) SDL_DestroyTexture(presentation.map_guide);
++    presentation.map_guide = nullptr;
+     if (presentation.menu_foreground) SDL_DestroyTexture(presentation.menu_foreground);
+     presentation.menu_foreground = nullptr;
+     for (auto& history : presentation.history) history.clear();
+@@ -3056,16 +3059,32 @@
+                     [](uint32_t color, int, int) { return color != 0x696969u; });
+             }
+         }
+-        if (view.panel_lcd >= 0 && view.map_stats) {
+-            const SDL_Rect crop{8, 7, 121, 126};
++        if (view.map_stats) {
+             const auto& game = focus == 0 ? top_rect : bottom_rect;
++            const auto hud = nds_gpu2d_sonic_world_map_hud();
++            constexpr SDL_Rect card{9, 8, 118, 124};
++            constexpr SDL_Rect guide{4, 5, 233, 172};
++            constexpr float inset = 3.0f;
+             const float width = game.w * 0.25f;
+-            const SDL_FRect dest{game.x + game.w - width - 3, game.y + 3.0f, width, width * crop.h / crop.w};
+-            const auto* pixels = nds_gpu2d_framebuffer(view.panel_lcd);
+-            if (sonic_upload_focus_panel(presentation,
+-                    pixels + crop.y * 256 + crop.x, crop.w, crop.h, 256)) {
+-                SDL_SetTextureBlendMode(presentation.focus_panel, SDL_BLENDMODE_NONE);
+-                sonic_render_focus_panel(renderer, presentation.focus_panel, {0, 0, float(crop.w), float(crop.h)}, &dest);
++            const float height = width * card.h / card.w;
++            if (hud.stats && sonic_upload_focus_panel(presentation,
++                    hud.stats + card.y * 256 + card.x, card.w, card.h, 256)) {
++                const SDL_FRect dest{game.x + game.w - width - inset, game.y + inset, width, height};
++                SDL_SetTextureBlendMode(presentation.focus_panel, SDL_BLENDMODE_BLEND);
++                sonic_render_focus_panel(renderer, presentation.focus_panel,
++                                         {0, 0, float(card.w), float(card.h)}, &dest);
++            }
++            if (hud.guide && sonic_upload_2d(presentation, 0, presentation.map_guide,
++                    hud.guide + guide.y * 256 + guide.x, guide.w, guide.h, 256)) {
++                // Keep the guide below the card as the aspect or window size changes.
++                const float scale = std::min(game.h / 288.0f,
++                    std::max(0.0f, game.h - height - 3 * inset) / guide.h);
++                const float w = guide.w * scale;
++                const float h = guide.h * scale;
++                const SDL_FRect dest{game.x + game.w - w - inset, game.y + game.h - h - inset, w, h};
++                SDL_SetTextureBlendMode(presentation.map_guide, SDL_BLENDMODE_BLEND);
++                sonic_render_focus_panel(renderer, presentation.map_guide,
++                                         {0, 0, float(guide.w), float(guide.h)}, &dest);
+             }
+         }
+         if (view.native_options && !menu_open && runtime_ui)
+@@ -5328,6 +5347,7 @@
+             runtime_menu_open(), published_lcd, ready_ns, scene, scene_work);
+         if (continuous_camera.active()) view.pan_gameplay = false;
+         nds_gpu2d_set_menu_foreground(view.foreground_layers());
++        nds_gpu2d_set_sonic_world_map_hud(view.map_stats);
+         const bool show_panel = !presentation.separate && !presentation.gl_top && g_sonic_pc.screen_mode &&
+             (view.focus < 0 || view.player || view.boss_panel || view.special_stage_play) &&
+             !runtime_menu_open() && !sonic_menu_paused &&
+--- a/runner/src/gpu2d.h
++++ b/runner/src/gpu2d.h
+@@ -87,6 +87,12 @@
+ };
+ bool nds_gpu2d_sonic_special_track();
+ bool nds_gpu2d_sonic_boss_transition();
++struct NdsSonicWorldMapHud {
++    const uint32_t* stats = nullptr;
++    const uint32_t* guide = nullptr;
++};
++void nds_gpu2d_set_sonic_world_map_hud(bool enabled);
++NdsSonicWorldMapHud nds_gpu2d_sonic_world_map_hud();
+ int nds_gpu2d_sonic_world_map_margin();
+ void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t visible_width, uint16_t hud_inset);
+ // World origins use the camera's 24.8 fixed-point units.
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -253,6 +253,12 @@
+ Frame g_menu_foreground[2];
+ std::array<bool, 192> g_menu_foreground_rows[2]{};
+ uint8_t g_menu_foreground_layers = 0;
++struct SonicWorldMapHudFrame {
++    Frame stats, guide;
++    std::array<bool, 192> rows{};
++};
++SonicWorldMapHudFrame g_sonic_world_map_hud[2];
++bool g_sonic_world_map_hud_enabled = false;
+ bool g_main_displayed_3d[2]{};
+ 
+ uint32_t hd_meta(const Pixel& p, bool effects_enabled) {
+@@ -1356,6 +1362,7 @@
+     bool pc_raster = false;
+     uint16_t sonic_wide_width = 0;
+     uint8_t menu_foreground_layers = 0;
++    bool sonic_world_map_hud = false;
+     SonicPanorama panorama;
+     const SonicWorldMap* world_map;
+     const SonicStageTerrain* terrain;
+@@ -1927,9 +1934,11 @@
+     const bool bg0_3d = engine == 0 && job.bg0_3d;
+ 
+     const bool menu = job.menu_foreground_layers && job.screen[engine] == 1 && mode == 1u;
++    const bool map_hud = job.sonic_world_map_hud && engine == 1 && job.screen[engine] == 0 &&
++        mode == 1u && (u.bgcnt[2] & 0xfffcu) == 0x0810u && (u.dispcnt & 0x0400u);
+     uint32_t* const foreground = menu
+         ? g_menu_foreground[job.buffer].data() + y * 256 : nullptr;
+-    if (menu || line_general_path(u, engine, bg0_3d, cap)) {
++    if (menu || map_hud || line_general_path(u, engine, bg0_3d, cap)) {
+         // General path: mirror melonDS DrawScanline ordering â€” composite
+         // (when the display or capture consumes it), display-mode mux,
+         // capture, master brightness on every mode except screen-off.
+@@ -1966,6 +1975,33 @@
+             // Main-memory display FIFO: the feed (0x04000068 + DMA mode 4)
+             // is not implemented; an unfed FIFO displays black.
+             std::fill_n(dst, 256, to_rgb32(bright(0u)));
++        }
++        if (map_hud) {
++            auto& frame = g_sonic_world_map_hud[job.buffer];
++            auto* const stats = frame.stats.data() + y * 256;
++            auto* const guide = frame.guide.data() + y * 256;
++            const unsigned backgrounds = bg_active_mask(u, false);
++            const auto* bubble = backgrounds & 1u ? &sc.bg_lines[0] : nullptr;
++            const auto* tails = backgrounds & 2u ? &sc.bg_lines[backgrounds & 1u] : nullptr;
++            const auto& card = sc.bg_lines[bool(bubble) + bool(tails)];
++            // BG2 carries both the beveled card and the blue wallpaper.
++            // Its card boundary starts at x=9 and is clipped 7px at the corners.
++            const int corner = std::max(0, 7 - std::min(y - 8, 131 - y));
++            for (int x = 0; x < 256; ++x) {
++                const auto text = bubble ? bubble->color[x] : 0u;
++                const auto portrait = tails ? tails->color[x] : 0u;
++                const auto art = text & 0x8000u ? text : portrait;
++                guide[x] = art & 0x8000u ? to_rgb32(bright(rgb6(static_cast<uint16_t>(art)))) : 0u;
++                stats[x] = 0u;
++                if (y >= 8 && y <= 131 && x >= 9 + corner && x <= 126 - corner &&
++                    (card.color[x] & 0x8000u)) {
++                    const auto& digits = sc.obj[x];
++                    const uint32_t color = digits.valid && digits.priority <= card.prio
++                        ? digits.color : rgb6(card.color[x]);
++                    stats[x] = to_rgb32(bright(color));
++                }
++            }
++            frame.rows[y] = true;
+         }
+         if (menu) {
+             for (int x = 0; x < 256; ++x) foreground[x] &= dst[x];
+@@ -2607,6 +2643,7 @@
+     job.buffer = static_cast<uint32_t>(g_front ^ 1);
+     job.line3d = nullptr;
+     job.menu_foreground_layers = g_menu_foreground_layers;
++    job.sonic_world_map_hud = g_sonic_world_map_hud_enabled;
+     job.world_map = nullptr;
+     if (y == 0) {
+         auto plan = g_sonic_panorama;
+@@ -3227,6 +3264,8 @@
+ void nds_gpu2d_reset(){
+     drain_pool(NDS_GPU2D_FENCE_FRAME);
+     g_unit={};
++    g_sonic_world_map_hud_enabled = false;
++    for (auto& frame : g_sonic_world_map_hud) frame.rows.fill(false);
+     for (auto& layers : g_pc_layers) layers.scanlines.fill(0);
+     for (auto& layers : g_pc_wide_layers) layers.scanlines.fill(0);
+     for (auto& frame : g_sonic_published_panorama) frame = {};
+@@ -3410,6 +3449,7 @@
+     }
+     g_front = in.front;
+     for (auto& rows : g_menu_foreground_rows) rows.fill(false);
++    for (auto& frame : g_sonic_world_map_hud) frame.rows.fill(false);
+     for (auto& layers : g_pc_layers) layers.scanlines.fill(0);
+     for (auto& layers : g_pc_wide_layers) layers.scanlines.fill(0);
+     for (auto& frame : g_sonic_published_panorama) frame = {};
+@@ -3590,6 +3630,7 @@
+     g_pc_layers[g_front ^ 1].scanlines.fill(0);
+     g_pc_wide_layers[g_front ^ 1].scanlines.fill(0);
+     g_menu_foreground_rows[g_front ^ 1].fill(false);
++    g_sonic_world_map_hud[g_front ^ 1].rows.fill(false);
+     g_main_displayed_3d[g_front ^ 1] = false;
+ }
+ 
+@@ -4138,6 +4179,18 @@
+ int nds_gpu2d_sonic_world_map_margin() {
+     return g_sonic_panorama.mode == NdsSonicPanorama::WorldMap
+         ? (g_sonic_panorama.width - 256) / 2 : 0;
++}
++
++void nds_gpu2d_set_sonic_world_map_hud(bool enabled) {
++    g_sonic_world_map_hud_enabled = enabled;
++}
++
++NdsSonicWorldMapHud nds_gpu2d_sonic_world_map_hud() {
++    drain_pool(NDS_GPU2D_FENCE_PRESENT);
++    const auto& frame = g_sonic_world_map_hud[g_front];
++    if (!std::all_of(frame.rows.begin(), frame.rows.end(), [](bool row) { return row; }))
++        return {};
++    return {frame.stats.data(), frame.guide.data()};
+ }
+ 
+ void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t width, uint16_t hud_inset) {

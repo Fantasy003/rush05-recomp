@@ -1,0 +1,70 @@
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -5495,7 +5495,13 @@
+             // a matching raster. A native LCD is never a wide fallback.
+             const bool complete = (!(panorama_lcds & 1u) || (panorama_top && panorama_top_width == visible_width)) &&
+                                   (!(panorama_lcds & 2u) || (panorama_bottom && panorama_bottom_width == visible_width));
+-            present_this_frame &= complete;
++            if (panorama == Panorama::BossTransition && !sonic_menu_paused) {
++                // Engine A alternates cameras. Each Engine B capture repeats
++                // the previous view; keep the matching live frame on screen.
++                present_this_frame = complete && published_lcd == view.focus;
++            } else {
++                present_this_frame &= complete;
++            }
+         }
+         phase_adaptive_ticks +=
+             SDL_GetPerformanceCounter() - adaptive_start;
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -1550,7 +1550,11 @@
+                   (panorama == NdsSonicPanorama::CharacterArt && bg == 2) ||
+                   (panorama == NdsSonicPanorama::Results && bg == 1) ||
+                   (panorama == NdsSonicPanorama::WorldMap && bg == 3);
+-        span[i] &= !special_intro_prompt && !special_tutorial_arc;
++        // The boss text plane scrolls through a hidden part of its 512-wide
++        // tilemap between pages. Keep that copy inside the native viewport.
++        const bool boss_dialogue_text = panorama == NdsSonicPanorama::Scene &&
++            engine == 0 && bg == 1 && kind == BgKind::Text && u.bgcnt[1] == 0x4604u;
++        span[i] &= !special_intro_prompt && !special_tutorial_arc && !boss_dialogue_text;
+         // The Main Menu wipe planes are 512-wide maps with the strip in
+         // their first 256 columns. Keep the menu's left-aligned origin.
+         const bool menu_wipe = panorama == NdsSonicPanorama::MainMenu &&
+@@ -4121,6 +4125,10 @@
+     return g_sonic_panorama.mode == NdsSonicPanorama::SpecialTrack;
+ }
+ 
++bool nds_gpu2d_sonic_boss_transition() {
++    return g_sonic_panorama.mode == NdsSonicPanorama::BossTransition;
++}
++
+ void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t width, uint16_t hud_inset) {
+     g_sonic_panorama = {mode, lcd_mask, width, hud_inset};
+     g_sonic_world_map = nullptr;
+--- a/runner/src/gpu2d.h
++++ b/runner/src/gpu2d.h
+@@ -86,6 +86,7 @@
+     None, Fixed, Scene, Gameplay, Title, Options, MainMenu, CharacterArt, WorldMap, Panel, StageReady, Results, Special, SpecialTrack, Opening, BossBattle, BossTransition, SpecialEmeralds
+ };
+ bool nds_gpu2d_sonic_special_track();
++bool nds_gpu2d_sonic_boss_transition();
+ void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t visible_width, uint16_t hud_inset);
+ // World origins use the camera's 24.8 fixed-point units.
+ void nds_gpu2d_latch_sonic_stage_origin(int world_x, int world_y, int pixel_width, int pixel_height);
+--- a/runner/vendor/melonds/GPU3D.cpp
++++ b/runner/vendor/melonds/GPU3D.cpp
+@@ -1460,8 +1460,13 @@
+     // mesh itself covers the margins. The track and models keep their FOV.
+     const bool fit_special_sky = RenderWidth > 256 && CurPolygonAttr == 0x001f8080u &&
+         TexParam == 0x4db03400u && TexPalette == 0x81u && nds_gpu2d_sonic_special_track();
++    // The ascending camera draws the white glow on a viewport-sized mesh.
++    // Fit that mesh to the wider view and preserve the model's projection.
++    const bool fit_ascent_glow = RenderWidth > 256 && CurPolygonAttr == 0x001f00c0u &&
++        TexParam == 0x1ad00800u && TexPalette == 0u && nds_gpu2d_sonic_boss_transition();
+     vertextrans->Position[0] = ExpandClipX(vertextrans->Position[0], RenderWidth,
+-        GuestWideProjection || fit_special_sky, Viewport[0] == 0 && Viewport[4] == 256);
++        GuestWideProjection || fit_special_sky || fit_ascent_glow,
++        Viewport[0] == 0 && Viewport[4] == 256);
+ 
+     // this probably shouldn't be.
+     // the way color is handled during clipping needs investigation. TODO

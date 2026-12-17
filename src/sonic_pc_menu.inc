@@ -57,7 +57,7 @@ constexpr const char* kSonicMenuSpanishActions[kSonicMenuActionCount] = {
 };
 const char* kSonicViews[] = {"NDS", "Single Screen"};
 const char* kSonicAspectModes[3]{};
-const char* const kSonicFrameRates[] = {"30 FPS", "60 FPS", "120 FPS", "144 FPS"};
+const char* const kSonicFrameRates[] = {"30 FPS", "60 FPS", "120 FPS"};
 const char* const kSonicHudInsetLabels[] = {"0 px", "8 px", "16 px", "24 px", "32 px"};
 const char* const kSonicGapLabels[] = {"0 px", "8 px", "16 px", "32 px", "64 px"};
 const char* kSonicLayoutLabels[3]{};
@@ -206,8 +206,8 @@ std::vector<RecompRuntimeUiItem> sonic_build_menu_items() {
            sonic_text("OpenGL uses software if unavailable. Reopen game.",
                       "OpenGL usa software si no esta disponible. Reabre."), kSonicRendererBackends);
     choice("sonic.hd_textures", Display, sonic_text("HD Textures","Texturas HD"),
-           sonic_text("4x 3D textures at 720p or higher. Reopen game.",
-                      "Texturas 3D x4 a 720p o superior. Volve a abrir."), kSonicOffOnChoices);
+           sonic_text("Local 2x 2D and 4x 3D upscaling. Reopen game.",
+                      "Escalado local 2D x2 y 3D x4. Volve a abrir."), kSonicOffOnChoices);
     choice("sonic.filter", Display, sonic_text("Scaling filter","Filtro"),
            sonic_text("Smooth edges softens pixel steps.","Suaviza las diagonales de pixeles."), kSonicFilters);
     choice("sonic.border", Display, sonic_text("Screen frame","Marco"),

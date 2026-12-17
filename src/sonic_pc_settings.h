@@ -19,7 +19,7 @@ struct SonicPcPreferences {
     int menu_language = 1; // 0 English, 1 Spanish
     int game_language = 0;
     int aspect_mode = 0;   // 0 original, 1 16:9, 2 21:9
-    int frame_rate = 1;    // 0 = 30, 1 = native (~60), 2 = 120, 3 = 144
+    int frame_rate = 1;    // 0 = 30, 1 = native (~60), 2 = 120
     int vsync = 0;
     int renderer_backend = 0; // Automatic, software, OpenGL compute.
     int audio_output = 0;     // Stereo, mono.
@@ -48,7 +48,7 @@ inline constexpr std::array<uint16_t, 8> kSonicRasterHeights{
 };
 inline constexpr std::array<int, 5> kSonicHudInsets{0, 8, 16, 24, 32};
 inline constexpr std::array<int, 5> kSonicLcdGaps{0, 8, 16, 32, 64};
-inline constexpr std::array<int, 4> kSonicDisplayRates{30, 60, 120, 144};
+inline constexpr std::array<int, 3> kSonicDisplayRates{30, 60, 120};
 inline constexpr int kSonicMaxVolume = 100;
 inline constexpr int kSonic720pPreset = 4;
 inline constexpr std::array<uint16_t, 3> kSonicAspectWidths{256, 342, 448};

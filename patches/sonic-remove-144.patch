@@ -1,0 +1,39 @@
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -1993,7 +1993,6 @@
+ }
+ 
+ // Opt-in diagnostic timestamps for successful primary-display submissions.
+-constexpr uint64_t kSonic144HzIntervalNs = 1'000'000'000ull / 144u;
+ constexpr uint64_t kSonic120HzIntervalNs = 1'000'000'000ull / 120u;
+ // The renderer submits on the same thread as the guest. During active
+ // work, reserve only enough lead to queue the cached image. When idle we
+@@ -2383,7 +2382,7 @@
+         }
+     }
+     ticks.swap += SDL_GetPerformanceCounter() - swap_start;
+-    if (p.history_interval_ns == kSonic120HzIntervalNs || p.history_interval_ns == kSonic144HzIntervalNs) {
++    if (p.history_interval_ns == kSonic120HzIntervalNs) {
+         // Keep the 120 Hz clock independent of short slips in submission.
+         // Expired slots are skipped instead of being submitted in a burst.
+         const uint64_t last = SDL_GetTicksNS();
+@@ -2463,7 +2462,7 @@
+         // A late producer frame usually spends that runway instead of
+         // repeating a displayed image.
+         const auto& primary = p.history[0];
+-        const bool can_repeat = (interval == kSonic120HzIntervalNs || interval == kSonic144HzIntervalNs) && !blends;
++        const bool can_repeat = interval == kSonic120HzIntervalNs && !blends;
+         if (!can_repeat && primary.following < 0 &&
+             (primary.queued < 0 || primary.pan_lcd[primary.shown] < 0 ||
+              primary.pan_lcd[primary.queued] < 0)) return;
+@@ -3488,9 +3487,7 @@
+     int interpolation_min_refresh_hz = 119; // accepts nominal 119.88 Hz modes
+     if (const uint64_t override_hz = environment_u64("NDS_FRAME_INTERPOLATION_MIN_REFRESH"))
+         interpolation_min_refresh_hz = static_cast<int>(std::min<uint64_t>(override_hz, 1000));
+-    const auto required_refresh = [&]() {
+-        return g_sonic_pc.frame_rate == 3 ? std::max(143, interpolation_min_refresh_hz) : interpolation_min_refresh_hz;
+-    };
++    const auto required_refresh = [&]() { return interpolation_min_refresh_hz; };
+     const bool legacy_interpolation = options.frame_interpolation == NdsFrameInterpolation::Blend;
+     bool interpolation_active = false;
+     int interpolation_refresh_hz = 0;

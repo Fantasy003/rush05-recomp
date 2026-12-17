@@ -1,0 +1,99 @@
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -233,6 +233,7 @@
+     std::array<Layer, 2> layers;
+     SonicStageOrigin origin;
+     bool fit_water_palace_backdrop = false;
++    bool altitude_limit = false;
+ };
+ SonicStageTerrain g_sonic_stage_terrain[2];
+ 
+@@ -895,6 +896,8 @@
+                         stage_layer->map_base != map_base))
+         stage_layer = nullptr;
+     const bool resample = scale_stage && mosaic_width == 1;
++    const bool altitude_foreground = scale_stage && terrain && terrain->altitude_limit &&
++        bg == 2 && cnt == 0x8010u;
+     const bool frame_transform = resample && stage_layer && stage_layer->frame_pa;
+     if (frame_transform) {
+         // The guest publishes the affine registers after the camera
+@@ -1020,6 +1023,10 @@
+         } else {
+             color = view16(palette, uint32_t{index} << 1u);
+         }
++        // The solid filler tile in this plane otherwise masks the sky and
++        // the glider, rings and enemies behind it in the wide compositor.
++        if (altitude_foreground && tile == 0x03e5u && index == 113u && color == 0x7bffu)
++            continue;
+         out.color[x] = static_cast<uint16_t>(color | 0x8000u);
+     }
+ }
+@@ -1510,8 +1517,8 @@
+         if (terrain && bg == 1 && kind == BgKind::Text && (u.bgcnt[bg] & 0xc000u) == 0xc000u) {
+             span[i] = true;
+             auto& line = bg_lines[i];
+-            if (terrain->fit_water_palace_backdrop && visible_width > 256) {
+-                // Water Palace has a fixed-width skyline within the wrapping map.
++            if ((terrain->fit_water_palace_backdrop || terrain->altitude_limit) && visible_width > 256) {
++                // These stages have fixed-width scenery within the wrapping map.
+                 // Fit the complete live scanline to the visible canvas. Writing
+                 // backwards preserves the source pixels during expansion.
+                 decode_text_line(u, engine, bg, y, palette, vram, line);
+@@ -2441,8 +2448,9 @@
+     ++g_sonic_stage_diag_frame;
+     out.origin = {};
+     std::array<uint8_t, 2> stage_and_act{};
+-    out.fit_water_palace_backdrop =
+-        copy(0x022c457cu, stage_and_act) && stage_and_act[0] == 1 && stage_and_act[1] < 2;
++    const bool regular_act = copy(0x022c457cu, stage_and_act) && stage_and_act[1] < 2;
++    out.fit_water_palace_backdrop = regular_act && stage_and_act[0] == 1;
++    out.altitude_limit = regular_act && stage_and_act[0] == 5;
+     uint32_t stream_flags = 0;
+     if (!copy(camera, stream_flags) || !copy(camera + 0x130u, maps) ||
+         !copy(camera + 0x10eu, stage_extent))
+--- a/runner/tests/gpu2d_window_test.cpp
++++ b/runner/tests/gpu2d_window_test.cpp
+@@ -1337,6 +1337,35 @@
+     return native.color[0] != native.color[245];
+ }
+ 
++bool test_sonic_altitude_limit_filler_is_transparent_in_wide() {
++    constexpr uint16_t filler_tile = 0x03e5;
++    constexpr uint8_t filler_index = 113;
++    std::array<uint8_t, 0x4000> map{}, characters{};
++    std::array<uint8_t, 0x400> palette{};
++    NdsVramRendererView view{};
++    view.bg[0] = map.data();
++    view.bg[7] = characters.data();
++    constexpr std::array<uint8_t, 4> entries{0xe5, 0x03, 0xe6, 0x03};
++    std::copy(entries.begin(), entries.end(), map.begin());
++    std::fill_n(characters.begin() + (filler_tile * 64u & 0x3fffu), 128, filler_index);
++    write16(palette, filler_index * 2, 0x7bff);
++    Unit unit{};
++    unit.bgcnt[2] = 0x8010;
++    unit.pa[0] = 384;
++    SonicStageTerrain stage{};
++    stage.altitude_limit = true;
++    BgLine line{};
++    decode_extended_line(unit, 0, 2, 0, palette.data(), view, line,
++                         0, 384, nullptr, &stage, true);
++    if (line.color[0] != 0 || line.color[8] != 0xfbffu) return false;
++    stage.altitude_limit = false;
++    decode_extended_line(unit, 0, 2, 0, palette.data(), view, line,
++                         0, 384, nullptr, &stage, true);
++    if (line.color[0] != 0xfbffu) return false;
++    decode_extended_line(unit, 0, 2, 0, palette.data(), view, line);
++    return line.color[0] == 0xfbffu;
++}
++
+ bool test_sonic_wide_affine_obj_samples_fractional_columns() {
+     std::array<uint8_t, 0x4000> characters{};
+     std::array<uint8_t, 0x400> palette{}, oam{};
+@@ -1386,6 +1415,7 @@
+     if (!test_sonic_water_palace_backdrop_fits_visible_canvas()) return 29;
+     if (!test_sonic_wide_known_map_preserves_live_tiles_and_bounds()) return 22;
+     if (!test_sonic_wide_affine_obj_samples_fractional_columns()) return 23;
++    if (!test_sonic_altitude_limit_filler_is_transparent_in_wide()) return 34;
+     if (!test_sonic_wide_stage_frame_with_late_affine_registers()) return 25;
+     if (!test_sonic_wide_upload_aligns_when_sparse_probes_repeat()) return 26;
+     if (!test_sonic_boss_transition_fills_capture_edges()) return 27;

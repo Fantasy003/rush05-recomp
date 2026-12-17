@@ -100,6 +100,7 @@ void sonic_pc_load(const std::string& path) {
         bounded("aspect_mode",static_cast<int>(kSonicAspectWidths.size()) - 1,g_sonic_pc.aspect_mode);
         bounded("hd_textures",1,g_sonic_pc.hd_textures);
         bounded("frame_rate",kSonicDisplayRates.size()-1,g_sonic_pc.frame_rate);
+        if (t["frame_rate"].value_or(0) == 3) g_sonic_pc.frame_rate = 2;
         bounded("vsync",1,g_sonic_pc.vsync);
         bounded("renderer_backend",2,g_sonic_pc.renderer_backend);
         bounded("audio_output",1,g_sonic_pc.audio_output);

@@ -19,7 +19,7 @@ This repository contains the project source, runtime patches, and build tooling.
 2. [ndsrecomp](https://github.com/RetroPortingToolKit/ndsrecomp) uses the separately supplied [rushrecomp](https://github.com/Tekkra-Pi/rushrecomp) analysis configs to locate ARM and Thumb code. It translates that code ahead of time to C, with dispatch tables that map guest program counters to the resulting host functions. The alignment guard rejects invalid ARM entry points that would otherwise round down and loop.
 3. MinGW compiles the generated C and links the banks into the Windows runner. The runner provides the DS memory map, CPU scheduling, graphics, audio, touch input, and save devices. Guest code outside the static banks can use the runtime's instruction interpreter. The original ROM supplies game resources during play.
 4. The runner boots directly with FreeBIOS and generated firmware. A runtime patch exposes the LCD HBlank status bit used by the original game's scanline polling code.
-5. SDL3 presents the output and handles Windows input. **Single Screen** follows the active DS display in supported gameplay. **Widescreen** and **Ultrawide** keep the selected aspect through gameplay, menus, and results in Single Screen mode. The 30, 60, 120 FPS settings control presentation. On a compatible display, 120 FPS schedule submissions every 8.33 and 6.94 ms respectively. Game logic runs at DS timing. Widescreen and Ultrawide use the latest completed image for extra refreshes. Original can blend adjacent images.
+5. SDL3 presents the output and handles Windows input. **Single Screen** follows the active DS display in supported gameplay. **Widescreen** and **Ultrawide** keep the selected aspect through gameplay, menus, and results in Single Screen mode. The 30, 60, and 120 FPS settings control presentation. On a compatible display, 120 FPS schedules submissions every 8.33 ms. Game logic runs at DS timing. Widescreen and Ultrawide use the latest completed image for extra refreshes. Original can blend adjacent images.
 
 This is a work in progress. The Windows build and startup path have been tested. Compatibility across the full campaign, special stages, and multiplayer is unverified. The shipped configuration has networking disabled.
 
@@ -29,8 +29,10 @@ Open **Options** from the main menu, then select **PC Settings** or press
 the control bound to Nintendo DS **R**. The Settings page opens beside Tails
 with the original sections and controls. Press **Esc** to return to Options.
 
-**HD Textures** locally scales decoded 3D textures by 4× with xBR and uses a
-720p minimum 3D raster when OpenGL 4.3 compute is available. **Widescreen**
+**HD Textures** locally scales 2D game artwork by 2× with Scale2x and decoded
+3D textures by 4× with xBR. Sprites, tile backgrounds, menus, and the HUD use
+the edge-aware 2D sampling in both 2D scenes and mixed 2D/3D scenes. The 3D
+texture option uses a 720p minimum raster when OpenGL 4.3 compute is available. **Widescreen**
 (16:9) and **Ultrawide** (21:9) show more of the stage in Single Screen mode.
 Aspect can be changed from PC Settings. Choosing Widescreen or Ultrawide
 enables Single Screen. Choosing Both Screens restores Original. HD Textures
@@ -40,7 +42,9 @@ fit the stage tile maps. **Original** uses 4:3 in Single Screen mode. Menus
 and results preserve the proportions of their original art on the selected canvas.
 The title and Tails’ Options screen use the game’s backdrop tiles across the viewport.
 Fixed artwork is cropped proportionally where necessary. The internal resolution
-setting applies to 3D rendering in all three aspect modes.
+setting applies to 3D rendering in all three aspect modes. With the governor
+inactive, the game resolves that raster at the LCD viewport size up to the
+selected internal resolution.
 
 **HUD inset** sets the left margin for rings, the Boost gauge, and lives in
 wide gameplay. **LCD layout** and **LCD gap** arrange both screens in the

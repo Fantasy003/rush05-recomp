@@ -1,0 +1,90 @@
+--- a/runner/src/gpu3d.cpp
++++ b/runner/src/gpu3d.cpp
+@@ -7,6 +7,7 @@
+ #include "gpu3d.h"
+ #include "host_profile.h"
+ 
++#include <array>
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdarg>
+@@ -43,6 +44,8 @@
+ // Last VRAM texture generation reflected into each flat view (0 = never
+ // refreshed; the live counter starts at 1).
+ uint64_t g_texture_flat_gen = 0;
++uint32_t g_flat_cloud_asset = 0;
++uint32_t g_flat_cloud_texture = 0;
+ uint64_t g_texpal_flat_gen = 0;
+ 
+ // ~7 frames of scheduler rounds at the 64-cycle rendezvous grid.
+@@ -446,13 +449,69 @@
+ // coherence pass refreshes the whole flat view from the live VRAM mapping
+ // and derives the renderer's "textures changed" input by comparing bytes.
+ 
++namespace {
++struct SonicCloudTexture {
++    uint32_t asset = 0;
++    uint32_t address = 0;
++};
++
++SonicCloudTexture sonic_cloud_texture(const GPU3D& gpu) {
++    // Altitude Limit shares one BAC animation and texture key across the
++    // cloud objects. A crane upload can leave that key pointing at crane
++    // pixels, even though the cloud draw still has its own palette.
++    if (bus_debug_read8(9, 0x022c457cu) != 5 ||
++        bus_debug_read8(9, 0x022c457du) >= 2)
++        return {};
++    const auto word = [](uint32_t address, uint32_t& value) {
++        std::array<uint8_t, 4> data{};
++        if (!bus_debug_copy(9, address, data.data(), data.size())) return false;
++        value = u32{data[0]} | (u32{data[1]} << 8) | (u32{data[2]} << 16) | (u32{data[3]} << 24);
++        return true;
++    };
++    uint32_t bac, address, palette;
++    if (!word(0x02369f74u, bac) || !word(0x02369facu, address) ||
++        !word(0x02369fb4u, palette) || bac < 0x02000000u || bac > 0x023ffc2cu ||
++        !address || (address & 7u) || address > 0x7fe00u || palette > 0x1ffe0u)
++        return {};
++
++    const uint32_t texture = 0x6d200000u | (address >> 3);
++    bool found = false;
++    for (uint32_t i = 0; i < gpu.RenderNumPolygons; ++i) {
++        const auto* polygon = gpu.RenderPolygonRAM[i];
++        if (!polygon || !(polygon->TexParam & 0x1c000000u) ||
++            (polygon->TexParam & 0xffffu) != (address >> 3))
++            continue;
++        if (polygon->TexParam != texture || polygon->TexPalette != palette >> 4 ||
++            polygon->Attr != 0x001f0080u)
++            return {};
++        found = true;
++    }
++    uint32_t magic, graphics, payload;
++    if (!found || !word(bac, magic) || magic != 0x0a434142u ||
++        !word(bac + 0x14u, graphics) || graphics != 0x140u ||
++        !word(bac + graphics + 4u, payload) || payload != 0x00020000u)
++        return {};
++    return {bac + graphics + 8u, address};
++}
++}  // namespace
++
+ bool GPU::MakeVRAMFlat_TextureCoherent(
+     NonStupidBitField<512*1024/VRAMDirtyGranularity>& dirty) noexcept {
+     const uint64_t gen = nds_vram_texture_generation();
+-    if (gen == g_texture_flat_gen) return false;
++    const auto cloud = sonic_cloud_texture(GPU3D);
++    if (gen == g_texture_flat_gen && cloud.asset == g_flat_cloud_asset &&
++        cloud.address == g_flat_cloud_texture)
++        return false;
+     g_texture_flat_gen = gen;
++    g_flat_cloud_asset = cloud.asset;
++    g_flat_cloud_texture = cloud.address;
+     static u8 fresh[512*1024];
+     nds_vram_copy_texture(fresh);
++    if (cloud.asset) {
++        std::array<uint8_t, 32 * 32 / 2> pixels{};
++        if (bus_debug_copy(9, cloud.asset, pixels.data(), pixels.size()))
++            std::memcpy(fresh + cloud.address, pixels.data(), pixels.size());
++    }
+     bool changed = false;
+     for (size_t offset = 0; offset < sizeof fresh;
+          offset += VRAMDirtyGranularity) {

@@ -1,0 +1,371 @@
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -1229,6 +1229,7 @@
+     SDL_Renderer* renderers[2]{};
+     SDL_Texture* textures[2]{};
+     SDL_Texture* focus_panel{};
++    std::vector<uint32_t> hd_2d_pixels;
+     SDL_Texture* menu_foreground{};
+     SDL_Texture* sample_targets[2]{};
+     uint32_t window_ids[2]{};
+@@ -2574,7 +2575,7 @@
+         NdsComputePresentTicks gl_ticks{};
+         if (!nds_compute_host_present_top(
+                 top_pixels, static_cast<uint16_t>(top_width),
+-                direct ? &direct_frame : nullptr, &gl_ticks)) {
++                direct ? &direct_frame : nullptr, &gl_ticks, g_sonic_pc.hd_textures != 0)) {
+             std::fprintf(stderr, "[gpu3d] direct top presentation failed\n");
+             ticks.ok = false;
+             return ticks;
+@@ -2584,8 +2585,7 @@
+         ticks.swap += gl_ticks.swap;
+         ++ticks.native_presents;
+         uint64_t start = SDL_GetPerformanceCounter();
+-        SDL_UpdateTexture(presentation.textures[1], nullptr, bottom_pixels,
+-                          bottom_width * sizeof(uint32_t));
++        sonic_upload_native_texture(presentation, 1, bottom_pixels, bottom_width);
+         ticks.upload += SDL_GetPerformanceCounter() - start;
+         const SDL_Rect screen_rect{
+             0, 0, presentation.screen_widths[1], kScreenHeight};
+@@ -2730,15 +2730,7 @@
+         presentation.raster_ready[0] = presentation.raster_ready[1] = false;
+         if (view.menu_art) {
+             const auto* foreground = nds_gpu2d_menu_foreground();
+-            if (foreground && !presentation.menu_foreground) {
+-                presentation.menu_foreground = SDL_CreateTexture(presentation.renderers[0],
+-                    SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 256, 192);
+-                if (presentation.menu_foreground) {
+-                    SDL_SetTextureBlendMode(presentation.menu_foreground, SDL_BLENDMODE_BLEND);
+-                    set_texture_scale_nearest(presentation.menu_foreground);
+-                }
+-            }
+-            if (foreground && presentation.menu_foreground) {
++            if (foreground) {
+                 const bool hd_foreground = (view.opening_art || view.special_intro_art) &&
+                     sonic_upload_pc_raster(presentation, 1, 1, nds_gpu2d_framebuffer(1),
+                                            kScreenWidth, view.foreground_layers());
+@@ -2746,8 +2738,10 @@
+                     foreground = sonic_opening_foreground(presentation.edge_pixels,
+                         nds_gpu2d_framebuffer(1), foreground);
+                 }
+-                menu_art_ready = hd_foreground || SDL_UpdateTexture(presentation.menu_foreground, nullptr,
+-                    foreground, 256 * sizeof(uint32_t));
++                menu_art_ready = hd_foreground || sonic_upload_2d(presentation, 0,
++                    presentation.menu_foreground, foreground, kScreenWidth, kScreenHeight, kScreenWidth);
++                if (menu_art_ready && !hd_foreground)
++                    SDL_SetTextureBlendMode(presentation.menu_foreground, SDL_BLENDMODE_BLEND);
+             }
+             if (menu_art_ready) {
+                 if (view.opening_art || view.special_intro_art) {
+@@ -2854,16 +2848,11 @@
+                 render_texture(renderer, presentation.textures[1], &page);
+                 const auto* native = nds_gpu2d_framebuffer(1);
+                 constexpr SDL_Rect source{15, 79, 33, 34};
+-                if (!presentation.focus_panel)
+-                    presentation.focus_panel = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+-                        SDL_TEXTUREACCESS_STREAMING, 240, 126);
+-                const SDL_Rect upload{0, 0, source.w, source.h};
+-                if (presentation.focus_panel && SDL_UpdateTexture(presentation.focus_panel, &upload,
+-                        native + source.y * 256 + source.x, 256 * sizeof(uint32_t))) {
+-                    const SDL_FRect src{0, 0, source.w, source.h};
++                if (sonic_upload_focus_panel(presentation,
++                        native + source.y * 256 + source.x, source.w, source.h, 256)) {
+                     const SDL_FRect target{float(page.x - source.w - 4), 80, source.w, source.h};
+                     SDL_SetTextureBlendMode(presentation.focus_panel, SDL_BLENDMODE_NONE);
+-                    SDL_RenderTexture(renderer, presentation.focus_panel, &src, &target);
++                    sonic_render_focus_panel(renderer, presentation.focus_panel, {0, 0, source.w, source.h}, &target);
+                     g_sonic_options_back = {int(target.x), int(target.y), source.w, source.h};
+                 }
+             } else if (bottom_width == layout.width) {
+@@ -2903,7 +2892,7 @@
+                     const SDL_FRect source{0, 0, 256, 149};
+                     const SDL_FRect destination{float(bottom_rect.x), float(bottom_rect.y),
+                                                 float(bottom_rect.w), float(bottom_rect.h)};
+-                    SDL_RenderTexture(renderer, art, &source, &destination);
++                    sonic_render_lcd_crop(renderer, art, source, &destination);
+                 }
+                 SDL_SetTextureColorMod(art, 255, 255, 255);
+             } else if (menu_art_ready && !view.opening_art) {
+@@ -2959,12 +2948,7 @@
+             const auto& screen = focus == 0 ? top_rect : bottom_rect;
+             auto* art = presentation.textures[1 - focus];
+             const auto& labels = sonic_stage_ready_labels(nds_gpu2d_framebuffer(1 - focus));
+-            if (!presentation.focus_panel) {
+-                presentation.focus_panel = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+-                    SDL_TEXTUREACCESS_STREAMING, 240, 126);
+-            }
+-            // Linear filtering can sample past the label rectangle. Initialize
+-            // a transparent pixel on every side of it in the shared texture.
++            // Leave transparent neighbours around the crop for linear filtering.
+             constexpr int pitch = kSonicStageLabelsWidth + 2;
+             constexpr int rows = kSonicStageLabelsHeight + 2;
+             static thread_local std::array<uint32_t, pitch * rows> padded{};
+@@ -2972,17 +2956,15 @@
+                 std::copy_n(labels.data() + y * kSonicStageLabelsWidth, kSonicStageLabelsWidth,
+                             padded.data() + (y + 1) * pitch + 1);
+             }
+-            const SDL_Rect region{0, 0, pitch, rows};
+-            if (presentation.focus_panel && SDL_UpdateTexture(presentation.focus_panel, &region,
+-                    padded.data(), pitch * sizeof(uint32_t))) {
++            if (sonic_upload_focus_panel(presentation, padded.data(), pitch, rows, pitch)) {
+                 SDL_SetTextureBlendMode(presentation.focus_panel, SDL_BLENDMODE_BLEND);
+-                const SDL_FRect sample{1, 1, kSonicStageLabelsWidth, kSonicStageLabelsHeight};
+                 constexpr float label_scale = 0.5f;
+                 constexpr float label_width = kSonicStageLabelsWidth * label_scale;
+                 const SDL_FRect dest{screen.x + screen.w - 4.0f - label_width,
+                                      float(screen.y + 48), label_width,
+                                      kSonicStageLabelsHeight * label_scale};
+-                SDL_RenderTexture(renderer, presentation.focus_panel, &sample, &dest);
++                sonic_render_focus_panel(renderer, presentation.focus_panel,
++                    {1, 1, kSonicStageLabelsWidth, kSonicStageLabelsHeight}, &dest);
+             }
+             if (stage_banner) {
+                 const int art_width = focus == 0 ? bottom_width : top_width;
+@@ -3003,7 +2985,7 @@
+                     const auto draw_span = [&](float source_x, float destination_x, float width) {
+                         const SDL_FRect source{source_left + source_x, 148, width, 32};
+                         const SDL_FRect dest{plate.x + destination_x, plate.y, width, 32};
+-                        SDL_RenderTexture(renderer, art, &source, &dest);
++                        sonic_render_lcd_crop(renderer, art, source, &dest);
+                     };
+                     set_texture_scale_nearest(art);
+                     draw_span(kScreenWidth - margin, 0, margin);
+@@ -3013,7 +2995,7 @@
+                     const SDL_FRect banner{0, 148, float(art_width), 32};
+                     const SDL_FRect text{plate.x + (plate.w - art_width) / 2, plate.y,
+                                          float(art_width), 32};
+-                    SDL_RenderTexture(renderer, art, &banner, &text);
++                    sonic_render_lcd_crop(renderer, art, banner, &text);
+                 }
+             }
+         }
+@@ -3021,10 +3003,6 @@
+             const auto& game = focus == 0 ? top_rect : bottom_rect;
+             const auto* pixels = nds_gpu2d_framebuffer(view.panel_lcd);
+             const auto draw_hud = [&](SDL_Rect crop, SDL_FRect dst, const auto& foreground) {
+-                if (!presentation.focus_panel)
+-                    presentation.focus_panel = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+-                        SDL_TEXTUREACCESS_STREAMING, 240, 126);
+-                if (!presentation.focus_panel) return;
+                 std::array<uint32_t, 240 * 47> hud{};
+                 for (int y = 0; y < crop.h; ++y) {
+                     for (int x = 0; x < crop.w; ++x) {
+@@ -3033,13 +3011,12 @@
+                             hud[y * crop.w + x] = color;
+                     }
+                 }
+-                const SDL_Rect region{0, 0, crop.w, crop.h};
+-                const SDL_FRect sample{0, 0, float(crop.w), float(crop.h)};
+-                SDL_SetTextureBlendMode(presentation.focus_panel, SDL_BLENDMODE_BLEND);
+-                SDL_SetTextureScaleMode(presentation.focus_panel, SDL_SCALEMODE_NEAREST);
+-                if (SDL_UpdateTexture(presentation.focus_panel, &region, hud.data(),
+-                                      crop.w * sizeof(uint32_t)))
+-                    SDL_RenderTexture(renderer, presentation.focus_panel, &sample, &dst);
++                if (sonic_upload_focus_panel(presentation,
++                                    hud.data(), crop.w, crop.h, crop.w)) {
++                    SDL_SetTextureBlendMode(presentation.focus_panel, SDL_BLENDMODE_BLEND);
++                    SDL_SetTextureScaleMode(presentation.focus_panel, SDL_SCALEMODE_NEAREST);
++                    sonic_render_focus_panel(renderer, presentation.focus_panel, {0, 0, float(crop.w), float(crop.h)}, &dst);
++                }
+             };
+             if (view.rings_panel) {
+                 const float center = game.x + game.w / 2.0f;
+@@ -3085,15 +3062,12 @@
+             const auto& game = focus == 0 ? top_rect : bottom_rect;
+             const float width = game.w * 0.25f;
+             const SDL_FRect dest{game.x + game.w - width - 3, game.y + 3.0f, width, width * crop.h / crop.w};
+-            if (!presentation.focus_panel)
+-                presentation.focus_panel = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+-                    SDL_TEXTUREACCESS_STREAMING, 240, 126);
+             const auto* pixels = nds_gpu2d_framebuffer(view.panel_lcd);
+-            const SDL_Rect region{0,0,crop.w,crop.h};
+-            const SDL_FRect sample{0,0,float(crop.w),float(crop.h)};
+-            if (presentation.focus_panel && SDL_UpdateTexture(presentation.focus_panel, &region,
+-                    pixels + crop.y * 256 + crop.x, 256 * sizeof(uint32_t)))
+-                SDL_RenderTexture(renderer, presentation.focus_panel, &sample, &dest);
++            if (sonic_upload_focus_panel(presentation,
++                    pixels + crop.y * 256 + crop.x, crop.w, crop.h, 256)) {
++                SDL_SetTextureBlendMode(presentation.focus_panel, SDL_BLENDMODE_NONE);
++                sonic_render_focus_panel(renderer, presentation.focus_panel, {0, 0, float(crop.w), float(crop.h)}, &dest);
++            }
+         }
+         if (view.native_options && !menu_open && runtime_ui)
+             sonic_draw_pc_settings_entry(renderer, presentation.window_ids[0], bottom_rect);
+@@ -3128,17 +3102,12 @@
+                         button_pixels[y * crop.w + x] = 0xff000000u | (neutral * 0x010101u);
+                     }
+                 }
+-                if (!presentation.focus_panel)
+-                    presentation.focus_panel = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+-                        SDL_TEXTUREACCESS_STREAMING, 240, 126);
+-                const SDL_Rect region{0, 0, crop.w, crop.h};
+-                if (presentation.focus_panel && SDL_UpdateTexture(presentation.focus_panel, &region,
+-                        button_pixels.data(), crop.w * sizeof(uint32_t))) {
++                if (sonic_upload_focus_panel(presentation,
++                        button_pixels.data(), crop.w, crop.h, crop.w)) {
+                     SDL_SetTextureBlendMode(presentation.focus_panel, SDL_BLENDMODE_BLEND);
+-                    const SDL_FRect sample{0, 0, float(crop.w), float(crop.h)};
+                     const SDL_FRect button{float(top_rect.x + (top_rect.w - crop.w) / 2),
+                                            float(top_rect.y + 126), float(crop.w), float(crop.h)};
+-                    SDL_RenderTexture(renderer, presentation.focus_panel, &sample, &button);
++                    sonic_render_focus_panel(renderer, presentation.focus_panel, {0, 0, float(crop.w), float(crop.h)}, &button);
+                     g_sonic_title_button = {int(button.x), int(button.y), crop.w, crop.h};
+                 }
+             }
+--- a/runner/src/melonds_compute/ComputeHost.cpp
++++ b/runner/src/melonds_compute/ComputeHost.cpp
+@@ -257,6 +257,7 @@
+ layout(location = 13) uniform uint pcLcd;
+ layout(location = 14) uniform uint pcForeground;
+ layout(location = 15) uniform ivec3 pcRasterRegion;
++layout(location = 16) uniform uint hd2d;
+ in vec2 uv;
+ out vec4 outColor;
+ 
+@@ -378,26 +379,47 @@
+     return top.color;
+ }
+ 
++// Use the same corner rules as the CPU Scale2x path. Select complete
++// integer texels so alpha, layer priority, and blend controls stay together.
++uvec4 sample2D(usampler2D source, vec2 position, ivec2 center)
++{
++    uvec4 pixel = texelFetch(source, center, 0);
++    if (hd2d == 0u) return pixel;
++    ivec2 step = ivec2(mix(vec2(-1.0), vec2(1.0), greaterThanEqual(fract(position), vec2(0.5))));
++    ivec2 horizontal = ivec2(step.x, 0);
++    ivec2 vertical = ivec2(0, step.y);
++    ivec2 last = textureSize(source, 0) - 1;
++    uvec4 a = texelFetch(source, clamp(center + horizontal, ivec2(0), last), 0);
++    uvec4 b = texelFetch(source, clamp(center + vertical, ivec2(0), last), 0);
++    if (any(notEqual(a, b))) return pixel;
++    uvec4 c = texelFetch(source, clamp(center - horizontal, ivec2(0), last), 0);
++    uvec4 d = texelFetch(source, clamp(center - vertical, ivec2(0), last), 0);
++    return any(notEqual(a, c)) && any(notEqual(b, d)) ? a : pixel;
++}
++
+ void main()
+ {
+     if (pcLcd != 0u) {
+         vec2 pos = vec2(uv.x, 1.0 - uv.y);
+-        ivec2 dst = ivec2(pos * vec2(pcRasterRegion.x, 192));
++        vec2 nativePosition = pos * vec2(pcRasterRegion.x, 192);
++        ivec2 dst = ivec2(nativePosition);
+         uvec4 config = texelFetch(texPcScanlines, ivec2(0, dst.y), 0);
+         if ((config.z & 3u) != pcLcd) {
+             outColor = pcForeground != 0u ? vec4(0.0) :
+-                vec4(texelFetch(texFallback, dst, 0)) / 255.0;
++                vec4(sample2D(texFallback, nativePosition, dst)) / 255.0;
+             return;
+         }
+         uvec2 pixel = texelFetch(texHdTop, dst, 0).xy;
+         // The window disabled BG0 here. The native compositor already
+         // resolved the same 2D layers, so a high-res blend has no work.
+         if ((pixel.y & 64u) == 0u && pcForeground == 0u) {
+-            outColor = vec4(texelFetch(texFallback, dst, 0)) / 255.0;
++            outColor = vec4(sample2D(texFallback, nativePosition, dst)) / 255.0;
+             return;
+         }
+-        Layer top = unpackLayer(pixel);
+-        Layer below = unpackLayer(texelFetch(texHdBelow, dst, 0).xy);
++        uvec2 scaled = sample2D(texHdTop, nativePosition, dst).xy;
++        // The center texel owns the DS window's BG0-enable flag.
++        Layer top = unpackLayer(((pixel.y ^ scaled.y) & 64u) == 0u ? scaled : pixel);
++        Layer below = unpackLayer(sample2D(texHdBelow, nativePosition, dst).xy);
+         int scroll = int((config.z >> 8) & 511u);
+         if (scroll >= 256) scroll -= 512;
+         pos.x = (pos.x * float(pcRasterRegion.x) + float(pcRasterRegion.y + scroll)) /
+@@ -427,8 +449,8 @@
+     }
+ 
+     ivec2 size = textureSize(texFallback, 0);
+-    ivec2 dst = ivec2(clamp(uv * vec2(size), vec2(0.0),
+-                            vec2(size) - vec2(1.0)));
++    vec2 nativePosition = uv * vec2(size);
++    ivec2 dst = ivec2(clamp(nativePosition, vec2(0.0), vec2(size) - 1.0));
+     if (hdMode != 0u) {
+         int s = int(max(scale3d, 1u));
+         ivec2 hiSize = size * s;
+@@ -448,8 +470,8 @@
+                 off = sx >= int(outputWidth) * s;
+             }
+         }
+-        Layer top = unpackLayer(texelFetch(texHdTop, dst, 0).xy);
+-        Layer below = unpackLayer(texelFetch(texHdBelow, dst, 0).xy);
++        Layer top = unpackLayer(sample2D(texHdTop, nativePosition, dst).xy);
++        Layer below = unpackLayer(sample2D(texHdBelow, nativePosition, dst).xy);
+         if (!off) {
+             vec4 hi = texelFetch(tex3dHi, ivec2(sx, dstHi.y), 0);
+             uint a3 = uint(round(hi.a * 31.0));
+@@ -479,7 +501,7 @@
+         return;
+     }
+     if (directMode == 0u) {
+-        uvec4 pixel = texelFetch(texFallback, dst, 0);
++        uvec4 pixel = sample2D(texFallback, nativePosition, dst);
+         outColor = vec4(pixel) / 255.0;
+         return;
+     }
+@@ -525,7 +547,7 @@
+             alpha3d = pixel3d.a & 31u;
+         }
+     }
+-    uvec4 object = texelFetch(texObject, dst, 0);
++    uvec4 object = sample2D(texObject, nativePosition, dst);
+     uint objectPriority = object.b >> 6;
+     uint objectAlphaCode = object.a;
+     bool objectValid = objectAlphaCode != 0u;
+@@ -769,7 +791,7 @@
+ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
+                                   unsigned short fallback_width,
+                                   const NdsGpu2dDirectFrame* direct_frame,
+-                                  NdsComputePresentTicks* ticks)
++                                  NdsComputePresentTicks* ticks, bool upscale_2d)
+ {
+     if (!g_active || !g_visible || !g_present_program || !ticks)
+         return false;
+@@ -841,6 +863,7 @@
+     glBindTexture(GL_TEXTURE_2D, g_fallback_texture[buffer]);
+     glUniform1ui(0, direct_frame ? 1u : 0u);
+     glUniform1ui(13, 0u);
++    glUniform1ui(16, upscale_2d);
+     glUniform1ui(1, static_cast<GLuint>(width));
+     glUniform1ui(11, hd_active ? 1u : 0u);
+     if (hd_active) {
+@@ -897,7 +920,7 @@
+ 
+ bool nds_compute_host_resolve_pc_raster(int lcd, const NdsGpu2dPcRasterFrame& layers,
+                                        const unsigned int* native_pixels, unsigned int raster,
+-                                       int width, int height, void* pixels, int pitch, unsigned int foreground,
++                                       int width, int height, void* pixels, int pitch, unsigned int foreground, bool upscale_2d,
+                                        unsigned int shared_texture, SDL_Window* texture_window,
+                                        void* texture_context)
+ {
+@@ -977,6 +1000,7 @@
+     glUseProgram(g_present_program);
+     glUniform1ui(13, static_cast<GLuint>(lcd + 1));
+     glUniform1ui(14, foreground);
++    glUniform1ui(16, upscale_2d);
+     glUniform3i(15, layers.width, layers.raster_left, layers.raster_width);
+     glBindVertexArray(g_present_vao);
+     glDrawArrays(GL_TRIANGLES, 0, 3);
+--- a/runner/src/melonds_compute/ComputeHost.h
++++ b/runner/src/melonds_compute/ComputeHost.h
+@@ -8,7 +8,7 @@
+ 
+ bool nds_compute_host_resolve_pc_raster(int lcd, const NdsGpu2dPcRasterFrame& layers,
+                                        const unsigned int* native_pixels, unsigned int raster,
+-                                       int width, int height, void* pixels, int pitch, unsigned int foreground,
++                                       int width, int height, void* pixels, int pitch, unsigned int foreground, bool upscale_2d,
+                                        unsigned int shared_texture = 0,
+                                        SDL_Window* texture_window = nullptr,
+                                        void* texture_context = nullptr);
+@@ -27,7 +27,7 @@
+ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
+                                   unsigned short fallback_width,
+                                   const NdsGpu2dDirectFrame* direct_frame,
+-                                  NdsComputePresentTicks* ticks);
++                                  NdsComputePresentTicks* ticks, bool upscale_2d);
+ void nds_compute_host_stop();
+ bool nds_compute_host_active();
+ using NdsComputeWaitPump = void (*)(void*);

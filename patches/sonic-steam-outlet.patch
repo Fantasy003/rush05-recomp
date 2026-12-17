@@ -1,0 +1,50 @@
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -3235,8 +3235,9 @@
+     return SonicContinuousCamera::object_cull_scale(axis, original);
+ }
+ 
+-extern "C" uint32_t nds_sonic_steam_sprite_x(uint32_t x, uint32_t camera_index) {
+-    return SonicContinuousCamera::steam_sprite_x(x, camera_index);
++extern "C" uint32_t nds_sonic_steam_sprite_position(uint32_t value, unsigned axis,
++                                                   uint32_t camera_index, uint32_t animator_group) {
++    return SonicContinuousCamera::steam_sprite_position(value, axis, camera_index, animator_group);
+ }
+ 
+ extern "C" uint32_t nds_sonic_segment_cull_limit(unsigned axis, uint32_t original) {
+@@ -6192,7 +6193,9 @@
+ extern "C" void nds_sonic_latch_render_origin() {}
+ extern "C" void nds_sonic_restore_render_origin() {}
+ extern "C" uint32_t nds_sonic_room_camera_value(uint32_t, unsigned, uint32_t value) { return value; }
+-extern "C" uint32_t nds_sonic_steam_sprite_x(uint32_t x, uint32_t) { return x; }
++extern "C" uint32_t nds_sonic_steam_sprite_position(uint32_t value, unsigned, uint32_t, uint32_t) {
++    return value;
++}
+ extern "C" uint32_t nds_sonic_segment_cull_limit(unsigned, uint32_t original) { return original; }
+ extern "C" void nds_sonic_prepare_segment_sprite(uint32_t, uint32_t) {}
+ extern "C" uint32_t nds_sonic_piston_cull_extent(unsigned, uint32_t original, uint32_t) { return original; }
+--- a/runner/src/frontend.h
++++ b/runner/src/frontend.h
+@@ -531,7 +531,8 @@
+ extern "C" void nds_sonic_latch_render_origin();
+ extern "C" void nds_sonic_restore_render_origin();
+ extern "C" uint32_t nds_sonic_room_camera_value(uint32_t base, unsigned field, uint32_t value);
+-extern "C" uint32_t nds_sonic_steam_sprite_x(uint32_t x, uint32_t camera_index);
++extern "C" uint32_t nds_sonic_steam_sprite_position(uint32_t value, unsigned axis,
++                                                   uint32_t camera_index, uint32_t animator_group);
+ extern "C" uint32_t nds_sonic_segment_cull_limit(unsigned axis, uint32_t original);
+ extern "C" void nds_sonic_prepare_segment_sprite(uint32_t object, uint32_t animator);
+ extern "C" uint32_t nds_sonic_piston_cull_extent(unsigned below, uint32_t original, uint32_t object);
+--- a/runner/src/tier3.cpp
++++ b/runner/src/tier3.cpp
+@@ -567,7 +567,9 @@
+         ++logged_instructions;
+         if (sonic_arm) {
+             if (fetch_addr == 0x0231a880u && in.raw == 0xe0860000u)
+-                ic.R[0] = nds_sonic_steam_sprite_x(ic.R[0], ic.R[7]);
++                ic.R[0] = nds_sonic_steam_sprite_position(ic.R[0], 0, ic.R[7], ic.R[4]);
++            if (fetch_addr == 0x0231a894u && in.raw == 0xe0853001u)
++                ic.R[3] = nds_sonic_steam_sprite_position(ic.R[3], 1, ic.R[7], ic.R[4]);
+             if (fetch_addr == 0x02032924u && in.raw == 0xe28d1050u)
+                 ic.R[1] = nds_sonic_piston_tile_position_matrix(ic.R[1], ic.R[6], ic.R[10]);
+             if (fetch_addr == 0x0206c420u && in.raw == 0xe1d505f0u)

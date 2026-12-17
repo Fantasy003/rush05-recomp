@@ -6,12 +6,13 @@
 #include <cstdint>
 
 inline void sonic_scale2x(const uint32_t* input, int width, int height,
-                         uint32_t* output) {
+                         uint32_t* output, int input_pitch = 0) {
+    if (!input_pitch) input_pitch = width;
     const int output_width = width * 2;
     for (int y = 0; y < height; ++y) {
-        const auto* row = input + static_cast<size_t>(y) * width;
-        const auto* above = y > 0 ? row - width : row;
-        const auto* below = y + 1 < height ? row + width : row;
+        const auto* row = input + static_cast<size_t>(y) * input_pitch;
+        const auto* above = y > 0 ? row - input_pitch : row;
+        const auto* below = y + 1 < height ? row + input_pitch : row;
         auto* upper = output + static_cast<size_t>(2 * y) * output_width;
         auto* lower = upper + output_width;
         for (int x = 0; x < width; ++x) {

@@ -1,0 +1,135 @@
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -1523,6 +1523,10 @@
+             continue;
+         }
+         if (reuse_backgrounds) continue;
++        const bool special_intro_prompt = panorama == NdsSonicPanorama::Special &&
++            engine == 0 && bg == 2;
++        const bool special_tutorial_arc = panorama == NdsSonicPanorama::SpecialTrack &&
++            engine == 0 && bg == 1;
+         // Only panorama backgrounds with real coverage can sample outside
+         // the DS viewport. Fixed panels and portraits keep their own origin.
+         span[i] = panorama == NdsSonicPanorama::Scene ||
+@@ -1539,6 +1543,7 @@
+                   (panorama == NdsSonicPanorama::CharacterArt && bg == 2) ||
+                   (panorama == NdsSonicPanorama::Results && bg == 1) ||
+                   (panorama == NdsSonicPanorama::WorldMap && bg == 3);
++        span[i] &= !special_intro_prompt && !special_tutorial_arc;
+         // The Main Menu wipe planes are 512-wide maps with the strip in
+         // their first 256 columns. Keep the menu's left-aligned origin.
+         const bool menu_wipe = panorama == NdsSonicPanorama::MainMenu &&
+@@ -1619,7 +1624,6 @@
+     const int start = (scene || terrain) ? crop : 0;
+     const int end = (scene || terrain) ? crop + visible_width : width;
+     int sky_left = start, sky_right = end;
+-    int sky_period = 0;
+     if (panorama == NdsSonicPanorama::SpecialTrack && bg0_3d && line3d) {
+         constexpr uint32_t color_mask = 0x003f3f3fu;
+         const auto is_sky = [&](int x) {
+@@ -1639,28 +1643,6 @@
+         while (right > overscan + 256 && !(line3d[right - 1] & color_mask)) --right;
+         if (left > start && has_sky_reference(left, 1)) sky_left = left;
+         if (right < end && has_sky_reference(right - 1, -1)) sky_right = right;
+-        if (sky_left != start || sky_right != end) {
+-            const int direction = sky_left != start ? 1 : -1;
+-            const int edge = direction == 1 ? sky_left : sky_right - 1;
+-            unsigned best_error = ~0u;
+-            for (int period = 12; period <= visible_width / 2; ++period) {
+-                const int sample = edge + direction * period;
+-                if (sample < start + 7 || sample >= end - 7 ||
+-                    !has_sky_reference(sample, direction)) continue;
+-                unsigned error = 0;
+-                for (int n = 0; n < 8; ++n) {
+-                    const uint32_t a = line3d[edge + direction * n];
+-                    const uint32_t b = line3d[sample + direction * n];
+-                    for (unsigned channel : {0u, 8u, 16u})
+-                        error += std::abs(int((a >> channel) & 63u) - int((b >> channel) & 63u));
+-                }
+-                if (error < best_error) {
+-                    best_error = error;
+-                    sky_period = period;
+-                }
+-            }
+-            if (best_error > 32u) sky_period = 0;
+-        }
+     }
+     for (int x = start; x < end; ++x) {
+         const int hud_x = x - (anchor_scene_left ? object_origin : overscan);
+@@ -1687,6 +1669,12 @@
+             int column = span[i] ? x : scene || (bg == 0 && fixed_bg0) ? hud_x : guest_x;
+             if (!(window_mask & (1u << bg))) continue;
+             const BgLine& l = bg_lines[i];
++            if (engine == 0 && panorama == NdsSonicPanorama::Special && bg == 2 && outside) {
++                // BG2 includes both the centered touch panel and its striped
++                // backing. Extend only the row's backing, without wrapping
++                // the panel around from the other end of the text map.
++                column = 255;
++            }
+             if (panorama == NdsSonicPanorama::MainMenu && hud_x >= 256) {
+                 if (!span[i]) {
+                     column = 255;
+@@ -1747,14 +1735,9 @@
+         const bool sky_extension = x < sky_left || x >= sky_right;
+         if (sky_extension) {
+             const int edge = x < sky_left ? sky_left : sky_right - 1;
+-            const int direction = x < sky_left ? 1 : -1;
+-            const int offset = sky_period ? sky_period - 1 - (std::abs(x - edge) - 1) % sky_period : 0;
+-            const int sample = std::clamp(edge + direction * offset, start, end - 1);
+-            const uint32_t color = line3d[sample];
+-            const unsigned red = color & 63u, green = (color >> 8) & 63u;
+-            const bool sky = (color & 0x1f000000u) && red >= 40u &&
+-                red > green + 12u && ((color >> 16) & 63u) < 18u;
+-            push(Pixel{(sky ? color : line3d[edge]) & 0x003f3f3fu, 0x01u, 0, prio3d, 1, true});
++            // A loaded frame can carry the original sky geometry until the
++            // guest submits the wider mesh. Hold the actual edge for that frame.
++            push(Pixel{line3d[edge] & 0x003f3f3fu, 0x01u, 0, prio3d, 1, true});
+         }
+         if (layers && x >= crop && x < crop + visible_width) {
+             const size_t offset = (y * visible_width + x - crop) * 2u;
+@@ -4126,6 +4109,10 @@
+ 
+ }  // namespace
+ 
++bool nds_gpu2d_sonic_special_track() {
++    return g_sonic_panorama.mode == NdsSonicPanorama::SpecialTrack;
++}
++
+ void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t width, uint16_t hud_inset) {
+     g_sonic_panorama = {mode, lcd_mask, width, hud_inset};
+     g_sonic_world_map = nullptr;
+--- a/runner/src/gpu2d.h
++++ b/runner/src/gpu2d.h
+@@ -85,6 +85,7 @@
+ enum class NdsSonicPanorama : uint8_t {
+     None, Fixed, Scene, Gameplay, Title, Options, MainMenu, CharacterArt, WorldMap, Panel, StageReady, Results, Special, SpecialTrack, Opening, BossBattle, BossTransition, SpecialEmeralds
+ };
++bool nds_gpu2d_sonic_special_track();
+ void nds_gpu2d_set_sonic_panorama(NdsSonicPanorama mode, unsigned lcd_mask, uint16_t visible_width, uint16_t hud_inset);
+ // World origins use the camera's 24.8 fixed-point units.
+ void nds_gpu2d_latch_sonic_stage_origin(int world_x, int world_y, int pixel_width, int pixel_height);
+--- a/runner/vendor/melonds/GPU3D.cpp
++++ b/runner/vendor/melonds/GPU3D.cpp
+@@ -25,6 +25,7 @@
+ #include "GPU3D_Soft.h"
+ #include "Platform.h"
+ #include "GPU3D.h"
++#include "gpu2d.h"
+ 
+ namespace melonDS
+ {
+@@ -1454,8 +1455,13 @@
+     // depth, guest matrices, and hardware registers remain unchanged.
+     // Skipped under GuestWideProjection: the guest's own frustum is already
+     // band-wide there, and applying both widenings compounds the FOV.
++    // The Special Stage's decorative sky used the full native screen.
++    // Keep its horizontal clip coordinates for the wider viewport so the
++    // mesh itself covers the margins. The track and models keep their FOV.
++    const bool fit_special_sky = RenderWidth > 256 && CurPolygonAttr == 0x001f8080u &&
++        TexParam == 0x4db03400u && TexPalette == 0x81u && nds_gpu2d_sonic_special_track();
+     vertextrans->Position[0] = ExpandClipX(vertextrans->Position[0], RenderWidth,
+-        GuestWideProjection, Viewport[0] == 0 && Viewport[4] == 256);
++        GuestWideProjection || fit_special_sky, Viewport[0] == 0 && Viewport[4] == 256);
+ 
+     // this probably shouldn't be.
+     // the way color is handled during clipping needs investigation. TODO

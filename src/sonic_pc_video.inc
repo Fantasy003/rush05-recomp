@@ -72,7 +72,6 @@ SonicScene sonic_current_scene(uint32_t* scene_work = nullptr) {
     bool player = false;
     bool stage_intro = false;
     bool boss_epilogue = false;
-    bool zone_dialog = false;
     bool zone_pause = false;
     uint32_t world_map_work = 0;
     SonicScene special_scene = SonicScene::Other;
@@ -105,30 +104,26 @@ SonicScene sonic_current_scene(uint32_t* scene_work = nullptr) {
         const bool stage_object = (update & ~1u) == 0x0206c3d0u;
         const bool intro_controller = update == 0x0205ec5cu;
         const bool victory_cutscene = boss_timer_stopped && update == 0x020486b9u;
-        const bool map_dialog_task = update == 0x022e3151u &&
-            read_task_word(task + 0x0c) == 0u;
+        const uint32_t destroy = read_task_word(task + 0x0c);
         const auto* match = std::find_if(std::begin(scene_tasks), std::end(scene_tasks),
             [update](const auto& entry) {
                 return entry.first_update <= update && update <= entry.last_update;
             });
-        if (!stage_object && !intro_controller && !victory_cutscene && !map_dialog_task &&
+        if (!stage_object && !intro_controller && !victory_cutscene &&
             match == std::end(scene_tasks)) continue;
         const uint32_t data = read_task_word(task + 0x10);
         if (data < 0x02000000u || data >= 0x02400000u || (data & 3u)) continue;
-        if (map_dialog_task) {
-            // The map's zone information task uses state 7 while its dialog is drawn.
-            zone_dialog |= bus_debug_read8(9, data) == 7u;
-        } else if (stage_object) {
+        if (stage_object) {
             player = true;
         } else if (intro_controller) {
             // The stage intro sets this flag in the same routine that
             // restores the player actions and starts the stage timer.
-            if (data <= 0x023ffb74u && read_task_word(task + 0x0c) == 0x0205eb68u &&
+            if (data <= 0x023ffb74u && destroy == 0x0205eb68u &&
                 !(bus_debug_read8(9, data + 0x48bu) & 0x20u))
                 stage_intro = true;
         } else if (victory_cutscene) {
-            boss_epilogue |= read_task_word(task + 0x0c) == 0x02048731u;
-        } else if (read_task_word(task + 0x0c) == match->destroy) {
+            boss_epilogue |= destroy == 0x02048731u;
+        } else if (destroy == match->destroy) {
             if (match->scene == SonicScene::BossTransition) {
                 if (scene_work) *scene_work = data;
                 return match->scene;
@@ -154,7 +149,14 @@ SonicScene sonic_current_scene(uint32_t* scene_work = nullptr) {
     }
     if (overlay_scene != SonicScene::Other) {
         if (scene_work) *scene_work = overlay_work;
-        return overlay_scene == SonicScene::ZoneMap && zone_dialog ? SonicScene::ZoneDialog : overlay_scene;
+        // The world map leaves dialogue tasks allocated while Sonic walks.
+        // The guest enables its text and dialogue backing layers for the
+        // duration of the conversation, including the space between pages.
+        if (overlay_scene == SonicScene::ZoneMap &&
+            (nds_gpu2d_read(0x04000000u, 4) & 0x0600u) == 0x0600u &&
+            nds_gpu2d_read(0x0400000au, 2) == 0x4604u)
+            return SonicScene::ZoneDialog;
+        return overlay_scene;
     }
     if (special_scene != SonicScene::Other) return special_scene;
     if (boss_epilogue) return SonicScene::BossVictory;
@@ -359,6 +361,27 @@ public:
         return scale >= 256 ? static_cast<uint16_t>(512 - scale) : original;
     }
 
+    static uint32_t steam_sprite_position(uint32_t value, unsigned axis,
+                                          uint32_t camera_index, uint32_t animator_group) {
+        if (camera_index || render_width_ <= 256 || !independent_stage_view() ||
+            bus_debug_read8(9, 0x022c457cu) != 4u)
+            return value;
+        const int overscan = (render_width_ - 256) / 2;
+        if (animator_group < 0x0200020cu || animator_group > 0x023fff64u ||
+            sonic_arm9_word(animator_group + 0x98u) != 2u)
+            return axis ? value : value - static_cast<uint32_t>(overscan);
+
+        // The left-facing outlet's mouth is at (-25, 2) from the object
+        // anchor. The guest supplies (-24, 0) before this effect is drawn.
+        // Project the narrow end of the plume through the same camera as
+        // the valve and cancel the compositor's non-affine OBJ centering.
+        const int32_t mouth = static_cast<int32_t>(value) + (axis ? 2 : -1);
+        const int raster_extent = axis ? 256 : render_width_;
+        const int origin = axis ? 0 : overscan;
+        const int scale = applied_scales_[axis] ? applied_scales_[axis] : raster_extent;
+        return static_cast<uint32_t>(int64_t{mouth} * raster_extent / scale - origin);
+    }
+
     static uint32_t segment_cull_limit(unsigned axis, uint32_t original) {
         if (!wider_view_ || !independent_stage_view()) return original;
         // The shaft and spiral segments use a separate fixed-size visibility test.
@@ -411,8 +434,43 @@ public:
         return type == waterPalaceEnemy || type == 0xa0u || type == 0xa1u ? 0 : flags;
     }
 
+    static void correct_rotated_stage_sprite_affine(uint32_t base, uint32_t animator) {
+        // This hook runs inside the sprite cell loop. The stack local at
+        // +0x14 is its entry index, and the placement matrices start at +0x50.
+        if (render_width_ <= 256) return;
+        const auto stage = bus_debug_read8(9, 0x022c457cu);
+        if ((stage != 3u && stage != 4u) || sonic_arm9_word(base - 0x50u + 0x14u) != 0)
+            return;
+        const uint32_t task = sonic_arm9_word(0x022b4574u);
+        const uint32_t destroy = stage == 3u ? 0x023184e4u : 0x0231af54u;
+        if (!valid_task(task, 0x0206c3d0u, destroy)) return;
+        const uint32_t object = sonic_arm9_word(task + 0x10u);
+        if (object < 0x02000000u || object > 0x023fff24u || (object & 3u) ||
+            (animator != object + 0x94u && animator != object + 0xdcu)) return;
+
+        // The orb and the steam outlet apply camera scaling before rotation.
+        // Move the scale factors to the screen axes for the cell placement and
+        // its inverse texture matrix. The pipe can have different X/Y zoom.
+        const int horizontal = stage == 3u ? render_width_ : applied_scales_[0];
+        const int vertical = stage == 3u ? 256 : applied_scales_[1];
+        if (!horizontal || !vertical) return;
+        const auto scale = [](uint32_t address, int numerator, int denominator) {
+            const int32_t old = static_cast<int32_t>(sonic_arm9_word(address));
+            write(address, static_cast<uint32_t>(int64_t{old} * numerator / denominator));
+        };
+        for (uint32_t offset = 0; offset < 0x40u; offset += 0x10u) {
+            const uint32_t position = base + offset;
+            const uint32_t inverse = position + 0x40u;
+            scale(position + 4u, horizontal, vertical);
+            scale(position + 8u, vertical, horizontal);
+            scale(inverse + 4u, vertical, horizontal);
+            scale(inverse + 8u, horizontal, vertical);
+        }
+    }
+
     static uint32_t piston_tile_position_matrix(uint32_t base, unsigned tile_flip, uint32_t animator) {
         if (!wider_view_ || !independent_stage_view()) return base;
+        correct_rotated_stage_sprite_affine(base, animator);
         const uint32_t piston = current_piston();
         if (!piston || (animator != piston + 0x20cu && animator != piston + 0x254u))
             return base;
@@ -1031,14 +1089,14 @@ bool sonic_upload_pc_raster(FrontendPresentation& p, int screen, int lcd,
                 viewport.h * lcd_rect.h / g_sonic_screen_layout.height)), kScreenHeight, raster_height);
         }
 #endif
-        // Reduce the synchronous GL-to-SDL transfer before stepping down
-        // the 3D raster itself. Resolve with a uniform reduction to preserve aspect.
+        // Limit the transfer only when the governor is reducing render cost.
+        // Otherwise the resolve must keep the raster's detail up to the output size.
         const bool wide_readback = width > kScreenWidth && !p.pc_gl_context;
         constexpr int high_transfer_limit = 1080;
         constexpr int reduced_transfer_limit = 560;
-        const int transfer_limit = wide_readback && p.pc_governor_stage >= 1
-            ? (raster_height > 720 ? 720 : reduced_transfer_limit)
-            : (p.pc_governor_stage >= 1 || wide_readback) ? high_transfer_limit : raster_height;
+        const int transfer_limit = p.pc_governor_stage < 1 ? raster_height
+            : wide_readback ? (raster_height > 720 ? 720 : reduced_transfer_limit)
+            : high_transfer_limit;
         if (size[1] > transfer_limit) {
             size[0] = std::max(width, size[0] * transfer_limit / size[1]);
             size[1] = transfer_limit;
@@ -1060,13 +1118,14 @@ bool sonic_upload_pc_raster(FrontendPresentation& p, int screen, int lcd,
                     SDL_GetTextureProperties(texture), SDL_PROP_TEXTURE_OPENGL_TEXTURE_NUMBER, 0));
                 if (name) p.raster_ready[screen] = nds_compute_host_resolve_pc_raster(
                     lcd, layers, pixels, raster, size[0], size[1], nullptr, 0, foreground,
-                    name, p.windows[0], p.pc_gl_context);
+                    g_sonic_pc.hd_textures != 0, name, p.windows[0], p.pc_gl_context);
             }
             void* destination = nullptr;
             int pitch = 0;
             if (!p.raster_ready[screen] && SDL_LockTexture(texture, nullptr, &destination, &pitch)) {
                 p.raster_ready[screen] = nds_compute_host_resolve_pc_raster(
-                    lcd, layers, pixels, raster, size[0], size[1], destination, pitch, foreground);
+                    lcd, layers, pixels, raster, size[0], size[1], destination, pitch, foreground,
+                    g_sonic_pc.hd_textures != 0);
                 SDL_UnlockTexture(texture);
             }
             if (p.raster_ready[screen]) {
@@ -1092,20 +1151,57 @@ bool sonic_upload_pc_raster(FrontendPresentation& p, int screen, int lcd,
     return false;
 }
 
-bool sonic_upload_native_texture(FrontendPresentation& p, int screen,
-                                 const uint32_t* pixels, int width) {
-    float old_width = 0;
-    auto*& texture = p.textures[screen];
-    if (!texture || !SDL_GetTextureSize(texture, &old_width, nullptr) || old_width != width) {
+bool sonic_upload_2d(FrontendPresentation& p, int screen, SDL_Texture*& texture,
+                     const uint32_t* pixels, int width, int height, int pitch,
+                     int capacity_width = 0, int capacity_height = 0) {
+    const int scale = g_sonic_pc.hd_textures ? 2 : 1;
+    const int texture_width = std::max(width, capacity_width) * scale;
+    const int texture_height = std::max(height, capacity_height) * scale;
+    float old_width = 0, old_height = 0;
+    if (!texture || !SDL_GetTextureSize(texture, &old_width, &old_height) ||
+        old_width != texture_width || old_height != texture_height) {
         auto* replacement = SDL_CreateTexture(p.renderers[screen], SDL_PIXELFORMAT_ARGB8888,
-            SDL_TEXTUREACCESS_STREAMING, width, kScreenHeight);
+            SDL_TEXTUREACCESS_STREAMING, texture_width, texture_height);
         if (!replacement) return false;
         SDL_SetTextureScaleMode(replacement, g_sonic_pc.filter == 1
             ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST);
         if (texture) SDL_DestroyTexture(texture);
         texture = replacement;
     }
-    return SDL_UpdateTexture(texture, nullptr, pixels, width * sizeof(uint32_t));
+    const SDL_Rect region{0, 0, width * scale, height * scale};
+    if (scale == 2) {
+        p.hd_2d_pixels.resize(static_cast<size_t>(region.w) * region.h);
+        sonic_scale2x(pixels, width, height, p.hd_2d_pixels.data(), pitch);
+        pixels = p.hd_2d_pixels.data();
+        pitch = region.w;
+    }
+    return SDL_UpdateTexture(texture, &region, pixels, pitch * sizeof(uint32_t));
+}
+
+bool sonic_upload_native_texture(FrontendPresentation& p, int screen,
+                                 const uint32_t* pixels, int width) {
+    return sonic_upload_2d(p, screen, p.textures[screen], pixels, width, kScreenHeight, width);
+}
+
+bool sonic_upload_focus_panel(FrontendPresentation& p, const uint32_t* pixels,
+                              int width, int height, int pitch) {
+    return sonic_upload_2d(p, 0, p.focus_panel, pixels, width, height, pitch, 240, 126);
+}
+
+void sonic_render_focus_panel(SDL_Renderer* renderer, SDL_Texture* texture,
+                             SDL_FRect source, const SDL_FRect* destination) {
+    const float scale = g_sonic_pc.hd_textures ? 2.0f : 1.0f;
+    source = {source.x * scale, source.y * scale, source.w * scale, source.h * scale};
+    SDL_RenderTexture(renderer, texture, &source, destination);
+}
+
+void sonic_render_lcd_crop(SDL_Renderer* renderer, SDL_Texture* texture,
+                          SDL_FRect source, const SDL_FRect* destination) {
+    float height;
+    if (!texture || !SDL_GetTextureSize(texture, nullptr, &height)) return;
+    const float scale = height / kScreenHeight;
+    source = {source.x * scale, source.y * scale, source.w * scale, source.h * scale};
+    SDL_RenderTexture(renderer, texture, &source, destination);
 }
 
 void sonic_upload_screen(FrontendPresentation& p, int screen, int lcd, const uint32_t* pixels,
@@ -1113,7 +1209,8 @@ void sonic_upload_screen(FrontendPresentation& p, int screen, int lcd, const uin
     p.raster_ready[screen] = false;
     if (allow_raster && sonic_upload_pc_raster(p, screen, lcd, pixels, width, 0))
         return;
-    if (edge_smoothing && p.edge_textures[screen] && p.screen_widths[screen] == width) {
+    if (!g_sonic_pc.hd_textures && edge_smoothing && p.edge_textures[screen] &&
+        p.screen_widths[screen] == width) {
         p.edge_pixels.resize(static_cast<size_t>(width) * kScreenHeight * 4);
         sonic_scale2x(pixels, width, kScreenHeight, p.edge_pixels.data());
         p.edge_ready[screen] = SDL_UpdateTexture(p.edge_textures[screen], nullptr,
@@ -1206,7 +1303,7 @@ void sonic_draw_special_intro(SDL_Renderer* renderer, SDL_Texture* artwork,
     };
     const SDL_FRect striped_edge{0, 0, 4, 192};
     const SDL_FRect backdrop{float(canvas.x), float(canvas.y), float(canvas.w), float(canvas.h)};
-    SDL_RenderTexture(renderer, artwork, &striped_edge, &backdrop);
+    sonic_render_lcd_crop(renderer, artwork, striped_edge, &backdrop);
     if (panorama && canvas.w > screen.w) {
         constexpr float marquee_height = 51;
         const float left_width = float(screen.x - canvas.x);
@@ -1216,8 +1313,8 @@ void sonic_draw_special_intro(SDL_Renderer* renderer, SDL_Texture* artwork,
         const SDL_FRect right{right_edge, 0, right_width, marquee_height};
         const SDL_FRect left_target{backdrop.x, backdrop.y, left_width, marquee_height};
         const SDL_FRect right_target{backdrop.x + right_edge, backdrop.y, right_width, marquee_height};
-        SDL_RenderTexture(renderer, panorama, &left, &left_target);
-        SDL_RenderTexture(renderer, panorama, &right, &right_target);
+        sonic_render_lcd_crop(renderer, panorama, left, &left_target);
+        sonic_render_lcd_crop(renderer, panorama, right, &right_target);
     }
     // Only the logo is resized. The stripe pattern stays at one phase and
     // scale across the full image.
@@ -1225,7 +1322,7 @@ void sonic_draw_special_intro(SDL_Renderer* renderer, SDL_Texture* artwork,
     constexpr float logo_scale = 169.0f / 256.0f;
     const SDL_FRect logo_dest = position({5 + logo.x * logo_scale, 50,
                                           logo.w * logo_scale, logo.h * logo_scale});
-    SDL_RenderTexture(renderer, artwork, &logo, &logo_dest);
+    sonic_render_lcd_crop(renderer, artwork, logo, &logo_dest);
 
     float width = 256;
     float height = 192;
