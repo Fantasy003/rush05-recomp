@@ -274,6 +274,10 @@ std::vector<RecompRuntimeUiItem> sonic_build_menu_items() {
     choice("sonic.trick_button_jumps", Gameplay, sonic_text("Jump with Trick","Saltar con Truco"),
            sonic_text("Off uses only Jump to start a jump.","No: solo Saltar inicia el salto."),
            kSonicOffOnChoices);
+    choice("sonic.physics", Gameplay, sonic_text("Physics","Fisica"),
+           sonic_text("For Sonic and Blaze. Original keeps Rush physics.",
+                      "Para Sonic y Blaze. Original mantiene la fisica de Rush."),
+           kSonicPhysicsStyleLabels);
     choice("sonic.battle_role", BattlePlay, sonic_text("Connection","Conexion"),
            sonic_text("Applies next launch.","Se aplica al reabrir."), kSonicBattleRoles);
     items.push_back({"sonic.battle_local_ip", g_sonic_sections[BattlePlay],
@@ -320,6 +324,7 @@ int* sonic_menu_preference(const char* key) {
     if (std::strcmp(key,"sonic.dual_monitors_inverted")==0) return &g_sonic_pc.dual_monitors_inverted;
     if (std::strcmp(key,"sonic.performance_governor")==0) return &g_sonic_pc.performance_governor;
     if (std::strcmp(key,"sonic.trick_button_jumps")==0) return &g_sonic_pc.trick_button_jumps;
+    if (std::strcmp(key,"sonic.physics")==0) return &g_sonic_pc.physics;
     if (std::strcmp(key,"sonic.continuous_camera")==0) return &g_sonic_pc.continuous_camera;
     if (std::strcmp(key,"sonic.centralize_camera")==0) return &g_sonic_pc.centralize_camera;
     if (std::strcmp(key,"sonic.camera_fov")==0) return &g_sonic_pc.camera_fov;
@@ -370,6 +375,7 @@ int runtime_menu_set_value(void* context,const RecompRuntimeUiItem* item,int val
     if (preference == &g_sonic_pc.hud_inset ||
         preference == &g_sonic_pc.audio_output || preference == &g_sonic_pc.audio_volume ||
         preference == &g_sonic_pc.trick_button_jumps ||
+        preference == &g_sonic_pc.physics ||
         preference == &g_sonic_pc.continuous_camera ||
         preference == &g_sonic_pc.centralize_camera ||
         preference == &g_sonic_pc.camera_fov ||

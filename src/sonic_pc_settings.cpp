@@ -112,6 +112,14 @@ void sonic_pc_load(const std::string& path) {
         bounded("dual_monitors_inverted",1,g_sonic_pc.dual_monitors_inverted);
         bounded("performance_governor",1,g_sonic_pc.performance_governor);
         bounded("trick_button_jumps",1,g_sonic_pc.trick_button_jumps);
+        // Missing keys in older configs keep Original; out-of-range or
+        // non-integer values are ignored and also leave Original.
+        if (const toml::node* node = t["physics"].node();
+            node && node->is_integer()) {
+            if (const auto value = node->value<int64_t>();
+                value && *value >= 0 && *value < kSonicPhysicsStyleCount)
+                g_sonic_pc.physics = static_cast<int>(*value);
+        }
         bounded("continuous_camera",1,g_sonic_pc.continuous_camera);
         bounded("centralize_camera",1,g_sonic_pc.centralize_camera);
         bounded("camera_fov",kSonicCameraFovMaxChoice,g_sonic_pc.camera_fov);
@@ -161,6 +169,7 @@ bool sonic_pc_save(const std::string& path) {
                 << "\ndual_monitors_inverted = " << g_sonic_pc.dual_monitors_inverted
                 << "\nperformance_governor = " << g_sonic_pc.performance_governor
                 << "\ntrick_button_jumps = " << g_sonic_pc.trick_button_jumps
+                << "\nphysics = " << g_sonic_pc.physics
           << "\ncontinuous_camera = " << g_sonic_pc.continuous_camera
           << "\ncentralize_camera = " << g_sonic_pc.centralize_camera
           << "\ncamera_fov = " << g_sonic_pc.camera_fov
