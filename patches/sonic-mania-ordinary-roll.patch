@@ -1,0 +1,22 @@
+--- a/runner/src/tier3.cpp
++++ b/runner/src/tier3.cpp
+@@ -477,2 +477,5 @@
+             pages[(0x02347158u >> 12) & 1023u] = true;
++            // Default Ground/Idle Down checks and their shared ordinary action.
++            for (const uint32_t addr : {0x0234b2a0u, 0x0234c168u, 0x0234bdb8u})
++                pages[(addr >> 12) & 1023u] = true;
+             for (const uint32_t addr : {0x02334dccu, 0x0206a5ecu, 0x02339dd4u,
+@@ -523,4 +526,13 @@
+                 case 0x02339ea4u:
+                     if (opcode == 0xeb0005f6u) nds_sonic_latch_render_origin();
++                    break;
++                case 0x0234b2a0u:
++                case 0x0234c168u:
++                    if (opcode == 0xe2100080u)
++                        ic.R[0] = nds_sonic_mania_roll_down(ic.R[4], ic.R[0]);
++                    break;
++                case 0x0234bdb8u:
++                    if (opcode == 0xe3520080u)
++                        ic.R[2] = nds_sonic_mania_roll_selector(ic.R[4], ic.R[2]);
+                     break;
+                 case 0x02343decu:

@@ -6,6 +6,10 @@ target_sources(nds_runner PRIVATE
     src/sonic_player_trace.cpp
     src/sonic_player_mania_runtime.cpp
     src/sonic_diag_log.cpp)
+# The generic runner tests also compile runtime_arm.cpp, but do not link
+# the title-specific player bridge.
+set_property(SOURCE src/runtime_arm.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,nds_runner>:SONIC_MANIA_STATE_BRIDGE=1>")
 target_link_libraries(nds_runner PRIVATE comdlg32 shell32)
 set_target_properties(nds_runner PROPERTIES OUTPUT_NAME SonicRush WIN32_EXECUTABLE TRUE)
 if(WIN32)
@@ -60,3 +64,20 @@ target_compile_definitions(sonic_player_mania_runtime_test
     PRIVATE SONIC_MANIA_TEST_BRIDGE=1)
 add_test(NAME sonic_player_mania_runtime_test
          COMMAND sonic_player_mania_runtime_test)
+
+# Independently exercise charge, decay, signed release, gates and handoffs.
+add_executable(sonic_player_mania_spindash_test tests/sonic_player_mania_spindash_test.cpp)
+target_include_directories(sonic_player_mania_spindash_test PRIVATE src)
+add_test(NAME sonic_player_mania_spindash_test COMMAND sonic_player_mania_spindash_test)
+
+add_executable(sonic_player_mania_spindash_runtime_test
+    tests/sonic_player_mania_spindash_runtime_test.cpp src/sonic_player_mania_runtime.cpp)
+target_include_directories(sonic_player_mania_spindash_runtime_test PRIVATE src)
+target_compile_definitions(sonic_player_mania_spindash_runtime_test PRIVATE SONIC_MANIA_TEST_BRIDGE=1)
+add_test(NAME sonic_player_mania_spindash_runtime_test COMMAND sonic_player_mania_spindash_runtime_test)
+
+# Charged Drop Dash presentation: ordinary, cancelled and non-player draws
+# must pass through; both player characters share the same phase/silhouette.
+add_executable(sonic_player_mania_drop_visual_test tests/sonic_player_mania_drop_visual_test.cpp)
+target_include_directories(sonic_player_mania_drop_visual_test PRIVATE src)
+add_test(NAME sonic_player_mania_drop_visual_test COMMAND sonic_player_mania_drop_visual_test)

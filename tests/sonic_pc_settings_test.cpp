@@ -19,6 +19,7 @@
 
 #include "recomp_runtime_ui.h"
 #include "sonic_pc_settings.h"
+#include "sonic_player_mania_runtime.h"
 #include "frontend.h"
 
 // Minimal definitions needed by the real sonic_pc_menu.inc translation unit.
@@ -26,6 +27,7 @@ namespace {
 constexpr int kScreenWidth = 256;
 constexpr int kScreenHeight = 192;
 int g_test_failures = 0;
+unsigned g_style_resets = 0;
 
 void check(bool condition, const char* expression, int line) {
     if (condition) return;
@@ -37,6 +39,8 @@ void check(bool condition, const char* expression, int line) {
 
 // The real PC settings menu is included as maintained in frontend.cpp.
 #include "sonic_pc_menu.inc"
+
+void sonic_mania_reset_for_style_change() { ++g_style_resets; }
 
 int recomp_runtime_ui_insert_text(RecompRuntimeUi*, const char*) { return 1; }
 void recomp_runtime_ui_edit_text(RecompRuntimeUi*, RecompRuntimeUiTextEdit) {}
@@ -228,12 +232,21 @@ void test_menu_registration_and_live_apply() {
     CHECK(runtime_menu_is_enabled(&state, physics) == 1);
     int value = -1;
     CHECK(runtime_menu_get_value(&state, physics, &value) == 1 && value == 0);
+    g_style_resets = 0;
     CHECK(runtime_menu_set_value(&state, physics, 1) == 1);
+    CHECK(g_style_resets == 1);
     CHECK(g_sonic_pc.physics == kSonicPhysicsManiaStyle);
     CHECK(runtime_menu_get_value(&state, physics, &value) == 1 && value == 1);
+    CHECK(runtime_menu_set_value(&state, physics, 1) == 1); // same option is a no-op
+    CHECK(g_style_resets == 1);
+    CHECK(runtime_menu_set_value(&state, physics, 0) == 1);
+    CHECK(g_style_resets == 2 && g_sonic_pc.physics == kSonicPhysicsOriginal);
+    CHECK(runtime_menu_set_value(&state, physics, 1) == 1);
+    CHECK(g_style_resets == 3);
     // Out-of-range values are rejected before touching the preference.
     CHECK(runtime_menu_set_value(&state, physics, 2) == 0);
     CHECK(runtime_menu_set_value(&state, physics, -1) == 0);
+    CHECK(g_style_resets == 3);
     CHECK(g_sonic_pc.physics == kSonicPhysicsManiaStyle);
     // Choosing Mania-style does not require a restart or change display state.
     CHECK(state.restart_required == false);

@@ -1,0 +1,26 @@
+--- a/runner/src/tier3.cpp
++++ b/runner/src/tier3.cpp
+@@ -30,4 +30,5 @@
+ #include "coverage_manifest.h"
+ #include "live_overlay.h"
++#include "sonic_player_mania_drop_visual.h"
+ #include "emu_profile.h"
+ #include "sonic_jump_input.h"
+@@ -510,4 +511,17 @@
+                     if (opcode == 0xe3500000u)
+                         ic.R[0] = nds_sonic_piston_scan_flags(ic.R[0], ic.R[6]);
++                    break;
++                // Display-only arguments for the native 3D model matrix.
++                case 0x0206a57cu:
++                    if (opcode == 0xe59f1468u)
++                        ic.R[0] = nds_sonic_drop_visual_angle(ic.R[10], ic.R[9], ic.R[0]);
++                    break;
++                case 0x0206a5ccu:
++                    if (opcode == 0xe28d0090u)
++                        ic.R[1] = nds_sonic_drop_visual_scale_x(ic.R[10], ic.R[9], ic.R[1]);
++                    break;
++                case 0x0206a5d0u:
++                    if (opcode == 0xe3a03a01u)
++                        ic.R[2] = nds_sonic_drop_visual_scale_y(ic.R[10], ic.R[9], ic.R[2]);
+                     break;
+                 case 0x0206a5ecu:

@@ -1,0 +1,29 @@
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -1,4 +1,5 @@
+ #include "frontend.h"
+ #include "sonic_pc_settings.h"
++#include "sonic_player_mania_runtime.h"
+ #include "sonic_scale2x.h"
+ #include "sonic_screen_layout.h"
+--- a/runner/src/runtime_arm.cpp
++++ b/runner/src/runtime_arm.cpp
+@@ -9,5 +9,8 @@
+
+ #include "runtime_arm.h"
+ #include "frontend.h"
++#ifdef SONIC_MANIA_STATE_BRIDGE
++#include "sonic_player_mania_runtime.h"
++#endif
+
+ #include <algorithm>
+@@ -2281,6 +2284,9 @@
+
+ void runtime_savestate_invalidate_host_caches() {
++#ifdef SONIC_MANIA_STATE_BRIDGE
++    sonic_mania_discard_for_state_load();
++#endif
+     request_yield_poll();
+     g_static_guard = nullptr;
+     clear_dispatch_cache_all();
+     link_epoch_bump();

@@ -1,0 +1,35 @@
+--- a/runner/src/tier3.cpp
++++ b/runner/src/tier3.cpp
+@@ -33,6 +33,7 @@
+ #include "sonic_jump_input.h"
+ #include "sonic_pc_settings.h"
+ #include "sonic_player_trace.h"
++#include "sonic_player_mania_runtime.h"
+
+ using armv4t::CPUState;
+ using armv4t::Interpreter;
+@@ -478,7 +479,8 @@
+                                        0x02343decu, 0x02068e68u, 0x0206bad0u,
+                                        0x02032924u, 0x0206c420u, 0x02323004u,
+                                        0x023084d8u, 0x0231a880u, 0x02350230u, 0x0204c25cu,
+-                                       0x0206c528u, 0x0206c52cu, 0x0206c540u})
++                                       0x0206c528u, 0x0206c52cu, 0x0206c540u,
++                                       0x023448bcu})
+                 pages[(addr >> 12) & 1023u] = true;
+             return pages;
+         }();
+@@ -529,6 +531,14 @@
+                 case 0x0204c25cu:
+                     if (opcode == 0xe59f02c4u)
+                         nds_sonic_test_stage_character_hook();
++                    break;
++                case 0x023448bcu:
++                    if (opcode == 0xeb00064bu)
++                        nds_sonic_mania_water_before(ic.R[4]);
++                    break;
++                case 0x023448c0u:
++                    if (opcode == 0xe1a00004u)
++                        nds_sonic_mania_water_after(ic.R[4]);
+                     break;
+                 case 0x0206c528u:
+                     if (opcode == 0xe12fff31u)
