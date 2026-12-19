@@ -1,0 +1,35 @@
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -233,6 +233,7 @@
+     std::array<Layer, 2> layers;
+     SonicStageOrigin origin;
+     bool fit_water_palace_backdrop = false;
++    bool bound_vertical_backdrop = false;
+     bool altitude_limit = false;
+ };
+ SonicStageTerrain g_sonic_stage_terrain[2];
+@@ -1538,7 +1539,15 @@
+                 for (int x = visible_width - 1; x >= 0; --x)
+                     line.color[crop + x] = line.color[x * 256 / visible_width];
+             } else {
+-                decode_text_line(u, engine, bg, y, palette, vram, line, -overscan, width);
++                int source_line = y;
++                if (terrain->bound_vertical_backdrop && u.bgcnt[bg] == 0xe80bu) {
++                    // The skyline sits above the interior in the same 512-row map.
++                    // Stop the vertical camera at its last full viewport so the
++                    // sky cannot wrap around to the bottom of the interior.
++                    constexpr int last_scroll = 512 - 192;
++                    source_line -= std::max(0, static_cast<int>(u.bgy[bg] & 511u) - last_scroll);
++                }
++                decode_text_line(u, engine, bg, source_line, palette, vram, line, -overscan, width);
+             }
+             continue;
+         }
+@@ -2479,6 +2488,7 @@
+     std::array<uint8_t, 2> stage_and_act{};
+     const bool regular_act = copy(0x022c457cu, stage_and_act) && stage_and_act[1] < 2;
+     out.fit_water_palace_backdrop = regular_act && stage_and_act[0] == 1;
++    out.bound_vertical_backdrop = regular_act && (stage_and_act[0] == 2 || stage_and_act[0] == 4);
+     out.altitude_limit = regular_act && stage_and_act[0] == 5;
+     uint32_t stream_flags = 0;
+     if (!copy(camera, stream_flags) || !copy(camera + 0x130u, maps) ||

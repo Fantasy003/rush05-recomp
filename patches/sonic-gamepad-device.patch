@@ -1,0 +1,85 @@
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -868,6 +868,14 @@
+ #endif
+ }
+ 
++SDL_JoystickID sdl_controller_button_id(const SDL_Event& event) {
++#if defined(NDS_HAVE_SDL3)
++    return event.gbutton.which;
++#else
++    return event.cbutton.which;
++#endif
++}
++
+ uint8_t sdl_controller_button(const SDL_Event& event) {
+ #if defined(NDS_HAVE_SDL3)
+     return event.gbutton.button;
+@@ -3599,17 +3607,21 @@
+     unsigned title_start_frames = 0;
+     unsigned options_back_frames = 0;
+     uint16_t mph_prime_pressed = 0;
+-    // Left analog stick mapped to the D-pad (movement in MPH, menus
+-    // everywhere), kept separate from button-event state so a wobbling
+-    // stick never fights explicit D-pad presses.
+     uint16_t stick_pressed = 0;
+-    auto publish_keys = [&]() {
+-        nds_set_key_mask(static_cast<uint16_t>(
++    const auto published_key_mask = [&]() {
++        constexpr uint16_t horizontal = (1u << 4) | (1u << 5);
++        constexpr uint16_t vertical = (1u << 6) | (1u << 7);
++        const uint16_t digital = keyboard_pressed | controller_pressed;
++        // Explicit directions take priority over the analog stick on the same axis.
++        uint16_t analog = stick_pressed;
++        if (digital & horizontal) analog &= ~horizontal;
++        if (digital & vertical) analog &= ~vertical;
++        return static_cast<uint16_t>(
+             0x0FFFu &
+-            ~(keyboard_pressed | controller_pressed | mouse_pressed |
+-              mph_prime_pressed | stick_pressed | (title_start_frames ? 1u << 3 : 0u) |
+-              (options_back_frames ? 1u << 1 : 0u))));
++            ~(digital | mouse_pressed | mph_prime_pressed | analog |
++              (title_start_frames ? 1u << 3 : 0u) | (options_back_frames ? 1u << 1 : 0u)));
+     };
++    const auto publish_keys = [&]() { nds_set_key_mask(published_key_mask()); };
+     publish_keys();
+     nds_set_touch(0, 0, false);
+     bool running = true;
+@@ -4132,10 +4144,7 @@
+         g_input_debug.stick_pressed = stick_pressed;
+         g_input_debug.pad_engaged = mph_prime_pad_engaged ? 1 : 0;
+         g_input_debug.pad_aim_writes = mph_pad_aim_writes;
+-        g_input_debug.published_key_mask = static_cast<uint16_t>(
+-            0x0FFFu & ~(keyboard_pressed | controller_pressed |
+-                        mouse_pressed | mph_prime_pressed |
+-                        stick_pressed));
++        g_input_debug.published_key_mask = published_key_mask();
+         g_input_debug.relative_direct_writes = relative_direct_writes;
+         g_input_debug.mph_prime_key_downs = mph_prime_key_downs;
+         g_input_debug.mph_prime_mouse_downs = mph_prime_mouse_downs;
+@@ -4605,17 +4614,21 @@
+             if (event.type == SDL_CONTROLLERDEVICEREMOVED &&
+                 controller && sdl_controller_device_id(event) == controller_id) {
+                 SDL_GameControllerClose(controller);
+-                controller = nullptr;
+-                controller_id = -1;
++                controller = open_first_controller();
++                controller_id = controller ? sdl_controller_id(controller) : -1;
+                 controller_pressed = 0;
+-                // Pad-held Prime actions must not survive the device; the
+-                // keyboard/mouse can re-press theirs on the next event.
++                stick_pressed = 0;
++                runtime_stick_held = false;
++                runtime_stick_frames = 0;
++                // Pad-held actions must not survive a device change.
+                 clear_mph_prime_controls();
+                 clear_virtual_stylus();
+                 publish_keys();
+             }
+             if (event.type == SDL_CONTROLLERBUTTONDOWN ||
+                 event.type == SDL_CONTROLLERBUTTONUP) {
++                if (!controller || sdl_controller_button_id(event) != controller_id)
++                    continue;
+                 RecompRuntimeUiInput menu_input{};
+                 const bool was_open = runtime_menu_open();
+                 const auto button = static_cast<SDL_GameControllerButton>(sdl_controller_button(event));

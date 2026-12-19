@@ -1,0 +1,19 @@
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -4555,6 +4555,8 @@
+                             {options.savestate_build_id,
+                              options.savestate_rom_sha1},
+                             state_command);
++                    if (result.success && state_command.action == NdsSavestateSlotAction::Load)
++                        continuous_camera.clear_special_stage_return();
+                     savestate_notice = result.message;
+                     savestate_notice_until = SDL_GetPerformanceCounter() +
+                         frequency * 4u;
+@@ -5302,6 +5304,7 @@
+         if (sonic_menu_paused || turbo_active || frame_rate == 0)
+             sonic_reset_history(presentation);
+         if (!sonic_menu_paused) {
++            if (sonic_rom) continuous_camera.normalize_special_stage_return();
+             const bool was_continuous = continuous_camera.active();
+             const bool was_centered = continuous_camera.centered();
+             const int previous_fov = continuous_camera.fov_percent();

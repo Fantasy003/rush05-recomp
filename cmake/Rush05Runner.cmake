@@ -8,6 +8,12 @@ target_sources(nds_runner PRIVATE
     src/sonic_diag_log.cpp)
 target_link_libraries(nds_runner PRIVATE comdlg32 shell32)
 set_target_properties(nds_runner PROPERTIES OUTPUT_NAME SonicRush WIN32_EXECUTABLE TRUE)
+if(WIN32)
+    enable_language(RC)
+    target_sources(nds_runner PRIVATE src/sonic_rush.rc)
+    set_source_files_properties(src/sonic_rush.rc PROPERTIES
+        OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/sonic_rush.ico")
+endif()
 
 # Game-free PC Settings tests: defaults/legacy/invalid config fallbacks, save
 # round trips, and the real PC menu registration for the Physics option.

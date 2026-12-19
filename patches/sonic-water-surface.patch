@@ -1,0 +1,51 @@
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -1071,7 +1071,7 @@
+                      const NdsVramRendererView& vram,
+                      uint8_t* obj_window = nullptr, bool expand_affine = false,
+                      int boost_margin = -1, int object_origin = 0,
+-                     int map_right = 256) {
++                     int map_right = 256, bool wide_water = false) {
+     std::fill_n(out, out_width, Pixel{});
+     if (obj_window) std::fill_n(obj_window, out_width, 0u);
+     if (!(u.dispcnt&0x1000u)) return;
+@@ -1088,7 +1088,12 @@
+             if (!affine && (a0&0x0200u)) continue;
+             int bw=w,bh=h;
+             if (affine && (a0&0x0200u)){bw*=2;bh*=2;}
+-            const int sy=a0&0xFF;
++            // Water Palace lays out eight 32x8 tiles in screen space.
++            // Align the crest with the palette change at the water boundary.
++            const bool water = wide_water && (a0 & 0xff00u) == 0x4000u &&
++                (a1 & 0xfe1fu) == 0x4000u && (a1 & 0x0100u) == 0 &&
++                (a2 & 0xfffdu) == 0x3000u;
++            const int sy = (a0 & 255u) - (water ? 3 : 0);
+             int row=(line_y-sy)&0xFF;
+             if (row>=bh) continue;
+             const int raw_x = a1 & 511;
+@@ -1207,7 +1212,14 @@
+                             const uint8_t index=(rowbits>>((pxk&7)*4))&0xFu;
+                             if(!index)continue;
+                             p.color=rgb6(view16(palette,pal16+(index<<1)));
+-                            put_obj(out,out_width,output_sx+dx+k,p);
++                            const int x = output_sx + dx + k;
++                            put_obj(out, out_width, x, p);
++                            if (water) {
++                                // Continue the repeating waves through both
++                                // margins with their original tile phase.
++                                if (x >= 256) put_obj(out, out_width, x - 256, p);
++                                if (x + 256 < out_width) put_obj(out, out_width, x + 256, p);
++                            }
+                         }
+                     }
+                     dx+=run;
+@@ -1498,7 +1510,8 @@
+         const int map_right = panorama == NdsSonicPanorama::WorldMap && engine == 0 &&
+             !(u.dispcnt & 0x0600u) ? 256 + (visible_width - 256 + 1) / 2 : 256;
+         render_obj_line(u, engine, y, obj, width, oam, palette, vram,
+-                        obj_window, wide && !scene, boost_margin, object_origin, map_right);
++                        obj_window, wide && !scene, boost_margin, object_origin, map_right,
++                        engine == 0 && wide && terrain && terrain->fit_water_palace_backdrop);
+     }
+     if (profiling()) {
+         sc.obj_ns += static_cast<uint64_t>(

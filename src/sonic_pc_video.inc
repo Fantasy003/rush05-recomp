@@ -197,6 +197,7 @@ class SonicContinuousCamera {
     uint32_t saved_separation_x_ = 0;
     uint32_t saved_separation_y_ = 0;
     uint16_t saved_lcd_ = 0;
+    bool pending_leaf_storm_return_ = false;
     static inline int fov_percent_ = 100;
     static inline bool center_enabled_ = false;
     static inline bool wider_view_ = false;
@@ -228,6 +229,18 @@ class SonicContinuousCamera {
     static unsigned stage_event_type(uint32_t event) {
         if (event < 0x02000000u || event > 0x023ffff8u || (event & 1u)) return 0;
         return halfword(event + 2u);
+    }
+
+    static uint32_t mirage_ride() {
+        if (render_width_ <= 256 || bus_debug_read8(9, 0x022c457cu) != 2u ||
+            !independent_stage_view()) return 0;
+        const uint32_t ride = sonic_arm9_word(0x0236a2fcu);
+        return ride >= 0x02000000u && ride <= 0x023ffbd4u && !(ride & 3u) &&
+            sonic_arm9_word(ride + 0x68u) == 0x02319c34u ? ride : 0;
+    }
+
+    static bool mirage_drop_event(unsigned type) {
+        return type == 0x14u || type == 0x15u || type == 0x92u;
     }
 
     static unsigned piston_event_type(uint32_t event) {
@@ -431,7 +444,106 @@ public:
         // a live task owns the entry. Free entries can spawn inside the view.
         const unsigned type = stage_event_type(event);
         constexpr unsigned waterPalaceEnemy = 0x8fu;
+        if (mirage_drop_event(type) && mirage_ride()) return 0;
         return type == waterPalaceEnemy || type == 0xa0u || type == 0xa1u ? 0 : flags;
+    }
+
+    static uint32_t mirage_drop_bound(uint32_t bound, uint32_t event, bool top) {
+        if (event > 0x023ffff4u) return bound;
+        const unsigned type = stage_event_type(event);
+        if (!mirage_drop_event(type)) return bound;
+        const uint32_t ride = mirage_ride();
+        if (!ride) return bound;
+        const int32_t world_bound = static_cast<int32_t>(bound);
+        const int32_t origin = static_cast<int32_t>(sonic_arm9_word(ride + (top ? 0x14u : 0x10u))) >> 8;
+        // Re-evaluate each drop as the platform approaches. The placement's
+        // constructor still enforces its authored minimum distance and delay.
+        if (top) return std::min(world_bound, std::max(0, origin - 544));
+        int32_t lead = lcd_extent[0];
+        if (type == 0x92u) {
+            // Short-fuse rocks enter later so they reach the deck instead
+            // of clearing the front edge before the platform arrives.
+            const int32_t delay = bus_debug_read8(9, event + 9u);
+            lead = std::min(lead, 155 + 4 * delay / 5);
+        }
+        return std::min(world_bound, origin + lead);
+    }
+
+    static uint32_t altitude_wall_sprite_x(uint32_t x, uint32_t animator) {
+        if (render_width_ <= 256 || bus_debug_read8(9, 0x022c457cu) != 5u) return x;
+        const uint32_t task = sonic_arm9_word(0x022b4574u);
+        if (!valid_task(task, 0x0206c3d0u, 0x023265d8u)) return x;
+        const uint32_t object = sonic_arm9_word(task + 0x10u);
+        if (object < 0x02000000u || object > 0x023ffe00u ||
+            (animator != object + 0x94u && animator != object + 0xdcu) ||
+            sonic_arm9_word(object + 0x68u) != 0x02322f68u) return x;
+        // The upright scenery slides out to the left during the glider
+        // section. Steering left can otherwise pull it into the playfield.
+        return std::min<int32_t>(static_cast<int32_t>(x), 0);
+    }
+
+    static int32_t launcher_camera_x(int32_t camera_center, int32_t player_x, int32_t player_y) {
+        if (render_width_ <= 256 || bus_debug_read8(9, 0x022c457cu) != 3u)
+            return camera_center;
+        constexpr int32_t radius = 64 * 256;
+        constexpr int32_t full_weight_radius = 32 * 256;
+        constexpr uint32_t pool = 0x022b49a8u;
+        int32_t closest = radius;
+        int32_t anchor = camera_center;
+        for (uint32_t task = pool; task < pool + 256u * 0x1cu; task += 0x1cu) {
+            if (sonic_arm9_word(task + 0x18u) != 0x200f6u ||
+                !valid_task(task, 0x0206c3d0u, 0x022fb9c8u)) continue;
+            const uint32_t object = sonic_arm9_word(task + 0x10u);
+            if (object < 0x02000000u || object > 0x023ffe00u ||
+                stage_event_type(sonic_arm9_word(object + 0x1e0u)) != 0xbbu) continue;
+            const auto x = static_cast<int32_t>(sonic_arm9_word(object + 0x10u));
+            const auto y = static_cast<int32_t>(sonic_arm9_word(object + 0x14u));
+            const int32_t distance = std::max(std::abs(player_x - x), std::abs(player_y - y));
+            if (distance >= closest) continue;
+            closest = distance;
+            anchor = x;
+        }
+        const int32_t weight = std::min(radius - closest, radius - full_weight_radius);
+        return camera_center + static_cast<int32_t>(
+            int64_t{anchor - camera_center} * weight / (radius - full_weight_radius));
+    }
+
+    static int32_t altitude_flight_x(int32_t x) {
+        // The left lane alongside the tower is beyond the glider's steering
+        // range. Bring its objects toward the flight path, retaining order
+        // within the lane. Leave the outer cloud backdrop and wall in place.
+        constexpr int32_t left = 13440 * 256, right = 13664 * 256;
+        constexpr int32_t flight_left = 13740 * 256, flight_span = 48 * 256;
+        if (x < left || x >= right) return x;
+        return flight_left + static_cast<int32_t>(int64_t{x - left} * flight_span / (right - left));
+    }
+
+    static void adjust_altitude_flight_objects(uint32_t player) {
+        if (render_width_ <= 256 || bus_debug_read8(9, 0x022c457cu) != 5u ||
+            sonic_arm9_word(player + 0x68u) != 0x0234ec78u) return;
+        constexpr uint32_t pool = 0x022b49a8u;
+        for (uint32_t task = pool; task < pool + 256u * 0x1cu; task += 0x1cu) {
+            const uint32_t object = sonic_arm9_word(task + 0x10u);
+            if (object < 0x02000000u || object > 0x023ff600u || (object & 3u)) continue;
+            if (valid_task(task, 0x0206c3d0u, 0x022fb9c8u) &&
+                sonic_arm9_word(task + 0x18u) >> 16 == 2u) {
+                const unsigned type = stage_event_type(sonic_arm9_word(object + 0x1e0u));
+                if (type != 0x13u && type != 0xb5u && type != 0xb8u && type != 0xb9u) continue;
+                const auto x = static_cast<int32_t>(sonic_arm9_word(object + 0x10u));
+                const auto moved = altitude_flight_x(x);
+                if (moved == x) continue;
+                write(object + 0x10u, moved);
+                write(object + 0x1cu, sonic_arm9_word(object + 0x1cu) + (moved - x));
+            } else if (valid_task(task, 0x0235bd10u, 0x0235c168u)) {
+                // The ring task uses the same coordinates for its collectible
+                // and its draw. Entries with no map record are dropped rings.
+                for (uint32_t ring = object + 0x1a0u; ring < object + 0x9d4u; ring += 0x1cu) {
+                    if (!halfword(ring + 0x10u) || !sonic_arm9_word(ring + 0x18u)) continue;
+                    const auto x = static_cast<int32_t>(sonic_arm9_word(ring));
+                    write(ring, altitude_flight_x(x));
+                }
+            }
+        }
     }
 
     static void correct_rotated_stage_sprite_affine(uint32_t base, uint32_t animator) {
@@ -486,20 +598,62 @@ public:
     bool centered() const { return center_enabled_; }
     int fov_percent() const { return fov_percent_; }
 
+    void normalize_special_stage_return() {
+        constexpr uint32_t game = 0x022c4560u;
+        constexpr uint32_t special_stage = 0x40u;
+        constexpr uint32_t portal_x = 12608u, landing_y = 2482u;
+        const uint32_t stage = sonic_arm9_word(game + 0x18u);
+        const bool leaf_storm = halfword(game + 0x1cu) == 0u;
+        if (stage & special_stage) {
+            pending_leaf_storm_return_ = leaf_storm &&
+                sonic_arm9_word(game + 0x60u) == portal_x;
+            return;
+        }
+        if (!pending_leaf_storm_return_ || !(stage & 1u)) return;
+        if (!leaf_storm) {
+            pending_leaf_storm_return_ = false;
+            return;
+        }
+        const uint32_t player = sonic_arm9_word(0x0236ac60u);
+        if (player < 0x02000000u || player > 0x023fff90u || (player & 3u) ||
+            sonic_arm9_word(player + 0x68u) != 0x0234a288u) return;
+        pending_leaf_storm_return_ = false;
+        if (sonic_arm9_word(player + 0x10u) != portal_x * 256u) return;
+
+        // The return recreates the player at an airborne checkpoint.
+        // Place the fresh player on the landing below the portal before
+        // the next physics tick can carry them into the hanging spring.
+        write(player + 0x14u, landing_y * 256u);
+        write(player + 0x20u, landing_y * 256u);
+        bus_device_write16(9, player + 0x30u, 0u);
+    }
+
+    void clear_special_stage_return() { pending_leaf_storm_return_ = false; }
+
     // Runs after native tracking and before the camera's stage-specific offsets.
     static void center_view() {
         render_origin_valid_ = false;
-        if (!center_enabled_ || !independent_stage_view()) return;
+        const bool launcher_view = render_width_ > 256 && bus_debug_read8(9, 0x022c457cu) == 3u;
+        if (!independent_stage_view()) return;
         const uint32_t player = sonic_arm9_word(0x0236ac60u);
         if (player < 0x02000000u || player > 0x023fffe8u || (player & 3u)) return;
+        adjust_altitude_flight_objects(player);
+        if (!center_enabled_ && !launcher_view) return;
 
         for (unsigned axis = 0; axis < 2; ++axis) {
+            if (axis && !center_enabled_) break;
             const uint32_t offset = 4u * axis;
-            const int32_t target = static_cast<int32_t>(sonic_arm9_word(player + 0x10u + offset));
+            const auto player_position = static_cast<int32_t>(sonic_arm9_word(player + 0x10u + offset));
             const int32_t low = static_cast<int32_t>(sonic_arm9_word(camera + 0x4cu + offset));
             const int32_t high = static_cast<int32_t>(sonic_arm9_word(camera + 0x54u + offset));
             const int32_t scale = halfword(camera + 0x1eu + 2u * axis);
             const int32_t extent = scale * lcd_extent[axis];
+            const auto current = static_cast<int32_t>(sonic_arm9_word(camera + 4u + offset));
+            int32_t target = center_enabled_ ? player_position : current + extent / 2;
+            if (!axis && launcher_view)
+                target = launcher_camera_x(target, player_position,
+                    static_cast<int32_t>(sonic_arm9_word(player + 0x14u)));
+            if (!center_enabled_ && target == current + extent / 2) continue;
             const auto origin = std::clamp<int64_t>(
                 int64_t{target} - extent / 2, low, std::max<int64_t>(low, int64_t{high} - extent));
             write(camera + 4u + offset, static_cast<uint32_t>(origin));

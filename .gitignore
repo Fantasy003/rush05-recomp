@@ -15,7 +15,9 @@ __pycache__/
 *.obj
 *.o
 *.ico
+!/src/sonic_rush.ico
 *.png
+!/assets/rush05-repo-logo.png
 *.zip
 *.7z
 rom-path.txt

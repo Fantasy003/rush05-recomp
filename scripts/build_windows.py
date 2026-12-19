@@ -88,6 +88,13 @@ def apply_patches(nds, ui):
         (nds, "sonic-world-map-interface.patch"),
         (nds, "sonic-steam-outlet.patch"),
         (nds, "sonic-player-trace.patch"),
+        (nds, "sonic-gamepad-device.patch"),
+        (nds, "sonic-underground-backdrops.patch"),
+        (nds, "sonic-stage-object-placement.patch"),
+        (nds, "sonic-special-portal-anchor.patch"),
+        (nds, "sonic-water-surface.patch"),
+        (nds, "sonic-special-hud-transparency.patch"),
+        (nds, "sonic-special-stage-return.patch"),
         (ui, "recomp-ui.patch"),
     )
     for checkout, name in patches:
@@ -265,12 +272,16 @@ def patch_recompiled_camera_origin_hooks(title_banks):
     # Install the same camera phase hooks at the verified ARM sites.
     sites = {
         "0206A5EC": ("ldr r1,[r15,#0x3f4]", "nds_sonic_prepare_segment_sprite", (10, 9), None),
+        "020329E8": ("ldr r0,[r10,#0x2c]", "nds_sonic_altitude_wall_sprite_x", (5, 10), 5),
         "02334DCC": ("cmps r0,#0x0", "nds_sonic_piston_scan_flags", (0, 6), 0),
         "02339DD4": ("stm r13!,{r4,r14}", "nds_sonic_begin_native_camera", (), None),
         "02339E5C": ("bl 0x023425d0", "nds_sonic_center_camera", (), None),
         "02339EA4": ("bl 0x0233b684", "nds_sonic_latch_render_origin", (), None),
         "02343DEC": ("bl 0x02345aa8", "nds_sonic_begin_native_camera", (), None),
         "02343DF8": ("ldr r1,[r4,#0x58]", "nds_sonic_restore_render_origin", (), None),
+        "02350230": ("ldr r1,[r1,#0x10]", "nds_sonic_portal_anchor", (1, 5), 1),
+        "02350330": ("ldr r2,[r0,#0x14]", "nds_sonic_portal_anchor", (0, 5), 0),
+        "023503A0": ("ldr r2,[r0,#0x14]", "nds_sonic_portal_anchor", (0, 5), 0),
     }
     count = 0
     for body in sorted(title_banks.glob("*_[0-9][0-9].c")):
@@ -369,6 +380,10 @@ def patch_recompiled_gimmick_culling(title_banks):
                      "0u, {value}", "unsigned, uint32_t"),
         "0232302C": ("add r1,r3,#0xe0", 1, "_r_", "nds_sonic_segment_cull_limit",
                      "1u, {value}", "unsigned, uint32_t"),
+        "02334D9C": ("sub r2,r10,r2", 2, "_r_", "nds_sonic_mirage_drop_bound",
+                     "{value}, g_cpu.R[6], 0u", "uint32_t, uint32_t, unsigned"),
+        "02334DAC": ("add r2,r2,r3", 2, "_r_", "nds_sonic_mirage_drop_bound",
+                     "{value}, g_cpu.R[6], 1u", "uint32_t, uint32_t, unsigned"),
     }
     patched = 0
     for body in sorted(title_banks.glob("*_[0-9][0-9].c")):

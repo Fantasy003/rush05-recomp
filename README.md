@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/rush05-repo-logo.png" alt="Sonic Rush Recomp logo" width="500">
+</p>
+
 # rush05-recomp
 
 [![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/2650-sonic-rush/)

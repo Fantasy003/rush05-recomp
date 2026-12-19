@@ -1,0 +1,52 @@
+--- a/runner/src/frontend.h
++++ b/runner/src/frontend.h
+@@ -531,6 +531,8 @@
+ extern "C" void nds_sonic_latch_render_origin();
+ extern "C" void nds_sonic_restore_render_origin();
+ extern "C" uint32_t nds_sonic_room_camera_value(uint32_t base, unsigned field, uint32_t value);
++extern "C" uint32_t nds_sonic_mirage_drop_bound(uint32_t bound, uint32_t event, unsigned top);
++extern "C" uint32_t nds_sonic_altitude_wall_sprite_x(uint32_t x, uint32_t animator);
+ extern "C" uint32_t nds_sonic_steam_sprite_position(uint32_t value, unsigned axis,
+                                                    uint32_t camera_index, uint32_t animator_group);
+ extern "C" uint32_t nds_sonic_segment_cull_limit(unsigned axis, uint32_t original);
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -3248,6 +3248,14 @@
+ 
+ extern "C" uint32_t nds_sonic_room_camera_value(uint32_t base, unsigned field, uint32_t value) {
+     return SonicContinuousCamera::room_camera_value(base, field, value);
++}
++
++extern "C" uint32_t nds_sonic_mirage_drop_bound(uint32_t bound, uint32_t event, unsigned top) {
++    return SonicContinuousCamera::mirage_drop_bound(bound, event, top != 0);
++}
++
++extern "C" uint32_t nds_sonic_altitude_wall_sprite_x(uint32_t x, uint32_t animator) {
++    return SonicContinuousCamera::altitude_wall_sprite_x(x, animator);
+ }
+ 
+ extern "C" uint16_t nds_sonic_object_cull_scale(unsigned axis, uint16_t original) {
+@@ -6213,6 +6221,8 @@
+ extern "C" void nds_sonic_latch_render_origin() {}
+ extern "C" void nds_sonic_restore_render_origin() {}
+ extern "C" uint32_t nds_sonic_room_camera_value(uint32_t, unsigned, uint32_t value) { return value; }
++extern "C" uint32_t nds_sonic_mirage_drop_bound(uint32_t bound, uint32_t, unsigned) { return bound; }
++extern "C" uint32_t nds_sonic_altitude_wall_sprite_x(uint32_t x, uint32_t) { return x; }
+ extern "C" uint32_t nds_sonic_steam_sprite_position(uint32_t value, unsigned, uint32_t, uint32_t) {
+     return value;
+ }
+--- a/runner/src/tier3.cpp
++++ b/runner/src/tier3.cpp
+@@ -566,6 +566,12 @@
+         if (map_bound_extension) ic.R[1] -= map_bound_extension;
+         ++logged_instructions;
+         if (sonic_arm) {
++            if (fetch_addr == 0x02334d9cu && in.raw == 0xe04a2002u)
++                ic.R[2] = nds_sonic_mirage_drop_bound(ic.R[2], ic.R[6], 0);
++            if (fetch_addr == 0x02334dacu && in.raw == 0xe0822003u)
++                ic.R[2] = nds_sonic_mirage_drop_bound(ic.R[2], ic.R[6], 1);
++            if (fetch_addr == 0x020329e8u && in.raw == 0xe59a002cu)
++                ic.R[5] = nds_sonic_altitude_wall_sprite_x(ic.R[5], ic.R[10]);
+             if (fetch_addr == 0x0231a880u && in.raw == 0xe0860000u)
+                 ic.R[0] = nds_sonic_steam_sprite_position(ic.R[0], 0, ic.R[7], ic.R[4]);
+             if (fetch_addr == 0x0231a894u && in.raw == 0xe0853001u)
