@@ -26,6 +26,9 @@
 
 #include "sonic_pc_settings.h"
 #include "sonic_player_mania.h"
+#include "sonic_player_mania_dropdash.h"
+#include "sonic_player_mania_drop_visual.h"
+#include "sonic_player_mania_grip.h"
 #include "sonic_player_mania_platform.h"
 #include "sonic_player_mania_runtime.h"
 #include "sonic_player_trace_model.h"
@@ -67,6 +70,7 @@ constexpr uint32_t kTrigTable = 0x0206E470u;
 std::vector<uint8_t> g_ram;
 uint64_t g_tick = 100;
 int g_style = kSonicPhysicsOriginal;
+uint16_t g_jump_mask = kHeldJumpMask;
 uint64_t g_write_calls = 0;
 std::unordered_map<uint32_t, uint64_t> g_written_addresses;
 
@@ -201,6 +205,13 @@ void begin_test(int style, uint32_t work = kWork, int16_t ground = 0) {
     g_tick = 100;
     clear_fake_writes();
     g_style = style;
+    g_jump_mask = kHeldJumpMask;
+}
+
+void change_style(int style) {
+    if (g_style == style) return;
+    sonic_mania_reset_for_style_change();
+    g_style = style;
 }
 
 struct CallSite {
@@ -225,12 +236,17 @@ void guest_integrate(uint32_t work) {
         int16_t vy = raw_read_s16(work + 0x30u);
         if ((sf & kStateFlagGrounded) == 0u)
             vy = static_cast<int16_t>(vy + raw_read_s16(work + 0x40u));
+        if ((sf & kStateFlagGravity) && vy > raw_read_s16(work + 0x42u))
+            vy = raw_read_s16(work + 0x42u);
         x += vx;
         y += vy;
         set_s16(work + 0x30u, vy);
     } else if (state == kStateIdle || state == kStateGround ||
                state == kStateRoll) {
-        x += ground;
+        const auto a = kTrigTable + raw_read_u8(work + 1) * 64u;
+        x += asr32(ground * raw_read_s16(a + 2), 12) + raw_read_s16(work + 0x36);
+        y += asr32(ground * raw_read_s16(a), 12) + raw_read_s16(work + 0x38);
+        set_s16(work + 0x36, 0); set_s16(work + 0x38, 0);
     }
     set_s32(work + 0x10u, x);
     set_s32(work + 0x14u, y);
@@ -276,6 +292,17 @@ void test_original_no_writes_exact() {
         set_u16(kWork + 0x420u, t < 4 ? kHeldRight : 0);
         set_u16(kWork + 0x422u, t == 2 ? 1 : 0);
         emit_tick(kWork, [&]() {
+            const auto native_held = static_cast<uint16_t>(0x0083u | kHeldRight);
+            const auto before = snapshot_work(kWork);
+            CHECK_EQ(nds_sonic_mania_grip_gate(kWork, 300), 300u);
+            CHECK_EQ(nds_sonic_mania_roll_down(kWork, native_held), native_held);
+            CHECK_EQ(nds_sonic_mania_roll_selector(kWork, 73), 73u);
+            CHECK_EQ(nds_sonic_mania_drop_landing(kWork, kOrdinaryLandingInit), kOrdinaryLandingInit);
+            CHECK_EQ(nds_sonic_drop_visual_angle(kWork, kWork + 0x134u, 58), 58u);
+            CHECK_EQ(nds_sonic_drop_visual_scale_x(kWork, kWork + 0x134u, 4096), 4096u);
+            CHECK_EQ(nds_sonic_drop_visual_scale_y(kWork, kWork + 0x134u, 4096), 4096u);
+            CHECK(!nds_sonic_mania_drop_charged(kWork));
+            CHECK(snapshot_work(kWork) == before);
             if (t == 2) {
                 set_u32(kWork + 0x68u, kStateAir);
                 set_u32(kWork + 0x58u, 0x007E80D0u);
@@ -437,6 +464,75 @@ void test_skipped_callback_and_skip_integration() {
     CHECK_EQ(raw_read_s16(kWork + 0x34u), 524);
     CHECK_EQ(raw_read_s16(kWork + 0x4cu), 7777);
     CHECK(!address_written(kWork + 0x4cu));
+}
+
+void test_style_and_state_load_boundaries() {
+    begin_test(kSonicPhysicsManiaStyle, kWork, 2048);
+    set_u32(kWork + 0x58u, 0x007E00D1u);
+    set_u8(kWork + 1u, 0x1cu);
+    CallSite site;
+    site.before();
+    site.after();
+    const int16_t dx = raw_read_s16(kWork + 0x36u);
+    const int16_t dy = raw_read_s16(kWork + 0x38u);
+    CHECK(dx || dy);
+    const auto carried = raw_read_s16(kWork + 0x34u);
+    const auto y = raw_read_s32(kWork + 0x14u);
+    change_style(kSonicPhysicsOriginal);
+    CHECK_EQ(raw_read_u32(kWork + 0x58u), 0x007E00D1u);
+    CHECK_EQ(raw_read_s16(kWork + 0x36u), 0);
+    CHECK_EQ(raw_read_s16(kWork + 0x38u), 0);
+    CHECK_EQ(raw_read_s16(kWork + 0x34u), carried);
+    CHECK_EQ(raw_read_s32(kWork + 0x14u), y);
+    clear_fake_writes();
+    change_style(kSonicPhysicsManiaStyle);
+    site.after(); // pending snapshot does not survive a menu round trip
+    site.integrate_after();
+    CHECK_EQ(g_write_calls, 0);
+
+    begin_test(kSonicPhysicsManiaStyle, kWork, 2048);
+    set_u8(kWork + 1u, 0x1cu);
+    set_u32(kWork + 0x58u, 0x007E00D1u);
+    site.before();
+    site.after();
+    // A state load replaces RAM before host cache invalidation. Replaying
+    // an old saved flag or correction would corrupt the imported state.
+    set_u32(kWork + 0x58u, 0x007E00C1u);
+    set_s16(kWork + 0x36u, 21);
+    set_s16(kWork + 0x38u, -21);
+    const auto imported = snapshot_work(kWork);
+    clear_fake_writes();
+    sonic_mania_discard_for_state_load();
+    site.integrate_after();
+    CHECK_EQ(g_write_calls, 0);
+    CHECK(snapshot_work(kWork) == imported);
+}
+
+void test_configured_jump_mask() {
+    for (uint8_t character : {0, 1}) for (bool water : {false, true}) {
+        for (bool trick_also_jumps : {false, true}) {
+            begin_test(kSonicPhysicsManiaStyle);
+            g_jump_mask = drop_jump_mask(trick_also_jumps);
+            set_u8(kWork + 0x324u, character);
+            if (water) set_u32(kWork + 0x32cu, 0x80000001u | kCharFlagInWater);
+            const auto& tune = water ? kWet : kDry;
+            set_u16(kWork + 0x420u, 1);
+            set_u16(kWork + 0x422u, 1);
+            emit_tick(kWork, [] {
+                set_u32(kWork + 0x68u, kStateAir);
+                set_u32(kWork + 0x58u, 0x007E80D0u);
+            });
+            CHECK_EQ(raw_read_s16(kWork + 0x30u), q16_to_q8(-tune.jump_force));
+            set_u16(kWork + 0x420u, 2); // A released, only the trick / B held
+            set_u16(kWork + 0x422u, 2);
+            emit_tick(kWork, [] {});
+            CHECK_EQ(raw_read_s16(kWork + 0x30u),
+                     q16_to_q8(trick_also_jumps ? -tune.jump_force + tune.gravity : -tune.jump_cap));
+            set_u16(kWork + 0x422u, 0);
+            for (int t = 0; t < 22; ++t) emit_tick(kWork, [] {});
+            CHECK(!nds_sonic_mania_drop_charged(kWork)); // no renewed eligible press
+        }
+    }
 }
 
 void test_transition_cleanup_and_intro_latch() {
@@ -682,6 +778,203 @@ void test_special_exit_collision_and_ledge_fall() {
     CHECK_EQ(raw_read_s16(kWork + 0x34u), 555);
 }
 
+// Values below are independently observed native Q16 movement values,
+// converted to Rush Q8 only at the player-work boundary.
+void test_dry_reference_edges() {
+    for (uint8_t id : {0, 1}) {
+        for (uint8_t a : {3, 29, 87, 171, 224, 251}) {
+            begin_test(kSonicPhysicsManiaStyle, kWork, -490);
+            set_u8(kWork + 0x324, id);
+            set_u8(kWork + 1, a);
+            MotionState reference{}; reference.ground_q16 = -490 * 256;
+            int64_t X = 0, Y = 0;
+            for (int tick = 0; tick < 50; ++tick) {
+                set_u16(kWork + 0x420, kHeldLeft);
+                emit_tick(kWork, [&]{});
+                // Ground speeds (including Mania control-lock hysteresis) are
+                // independently cross-checked against the pinned reference.
+                ground_step(reference,kHeldLeft,a,mania_sine_q8(a),kDry);
+                const auto speed = reference.ground_q16;
+                int sx = mania_sine_q8(static_cast<uint8_t>(a+64)), sy = mania_sine_q8(a);
+                int dx = static_cast<int>(asr64(static_cast<int64_t>(abs32(speed))*sx,8));
+                int dy = static_cast<int>(asr64(static_cast<int64_t>(abs32(speed))*sy,8));
+                X += speed < 0 ? -dx : dx; Y += speed < 0 ? -dy : dy;
+                CHECK(std::llabs(256LL*raw_read_s32(kWork+0x10) - X) <= 128);
+                CHECK(std::llabs(256LL*raw_read_s32(kWork+0x14) - Y) <= 128);
+            }
+        }
+        begin_test(kSonicPhysicsManiaStyle, kWork, 256);
+        set_u8(kWork + 0x324, id);
+        emit_tick(kWork, [&]{});
+        emit_tick(kWork, [&]{set_u32(kWork+0x68,kStateAir);set_u32(kWork+0x58,0x007e80d0);});
+        for (int tick = 2; tick <= 110; ++tick) {
+            emit_tick(kWork, [&]{});
+            CHECK_EQ(raw_read_s16(kWork + 0x30), tick * 56);
+            CHECK_EQ(raw_read_s16(kWork + 0x34), raw_read_s16(kWork + 0x2e));
+        }
+    }
+    CHECK_EQ(ledge_vertical(-17 * 65536), -16 * 65536);
+    CHECK_EQ(ledge_vertical(17 * 65536), 16 * 65536);
+    CHECK_EQ(ledge_vertical(10 * 65536), 10 * 65536);
+}
+
+#include "sonic_player_mania_dropdash_cases.inc"
+
+void test_water_physics() {
+    constexpr uint32_t base = 0x80000001u;
+    const auto air = [] {
+        set_u32(kWork + 0x68, kStateAir);
+        set_u32(kWork + 0x58, 0x007E80D0u);
+    };
+    const auto water = [&](bool enter) {
+        nds_sonic_mania_water_before(kWork);
+        if (enter) set_s16(kWork + 0x30, 0); // stock Rush entry
+        set_u32(kWork + 0x32c, base | (enter ? kCharFlagInWater : 0));
+        nds_sonic_mania_water_after(kWork);
+    };
+    for (uint8_t character : {0,1}) {
+        begin_test(kSonicPhysicsManiaStyle);
+        set_u8(kWork + 0x324, character);
+        set_u32(kWork + 0x32c, base | kCharFlagInWater); // spawn submerged
+        set_u16(kWork + 0x420, kHeldRight);
+        for (int t = 1; t <= 140; ++t) {
+            emit_tick(kWork, [] {});
+            CHECK_EQ(raw_read_s16(kWork + 0x34), t >= 128 ? 768 : t * 6);
+        }
+        set_u16(kWork + 0x420, 0);
+        emit_tick(kWork, [] {});
+        CHECK_EQ(raw_read_s16(kWork + 0x34), 762);
+        set_u16(kWork + 0x420, kHeldLeft);
+        emit_tick(kWork, [] {});
+        CHECK_EQ(raw_read_s16(kWork + 0x34), 698); // skid 64
+        set_u16(kWork + 0x420, 0x0080u);
+        emit_tick(kWork, [] {set_u32(kWork + 0x68, kStateRoll);});
+        const int16_t roll = raw_read_s16(kWork + 0x34);
+        emit_tick(kWork, [] {set_u32(kWork + 0x68, kStateRoll);});
+        CHECK_EQ(raw_read_s16(kWork + 0x34), roll - 3);
+        for (bool held : {false,true}) {
+            begin_test(kSonicPhysicsManiaStyle);
+            set_u8(kWork + 0x324, character);
+            set_u32(kWork + 0x32c, base | kCharFlagInWater);
+            set_u16(kWork + 0x420, 1);
+            set_u16(kWork + 0x422, 1);
+            emit_tick(kWork, air);
+            CHECK_EQ(raw_read_s16(kWork + 0x30), -912);
+            CHECK_EQ(raw_read_s32(kWork + 0x14), -912);
+            set_u16(kWork + 0x420, (held ? 1 : 0) | kHeldRight);
+            set_u16(kWork + 0x422, 0);
+            int vy = -912, y = vy;
+            for (int t=0;t<360;++t) {
+                vy += 16;
+                if (!held && vy < -512) vy = -512;
+                y += vy;
+                emit_tick(kWork, air);
+                CHECK_EQ(raw_read_s16(kWork + 0x30), vy);
+                CHECK_EQ(raw_read_s32(kWork + 0x14), y);
+                if (t==0) CHECK_EQ(raw_read_s16(kWork + 0x2e),12);
+                CHECK_EQ(raw_read_s16(kWork + 0x40),42); // host fields restored
+            }
+        }
+        begin_test(kSonicPhysicsManiaStyle);
+        set_u8(kWork + 0x324, character);
+        set_u16(kWork + 0x420, kHeldRight);
+        for (int t=0;t<10;++t) emit_tick(kWork, [] {});
+        CHECK_EQ(raw_read_s16(kWork + 0x34),120);
+        set_s16(kWork+0x2e,120);
+        set_s16(kWork+0x30,256);
+        water(true);
+        CHECK_EQ(raw_read_s16(kWork+0x34),60);
+        CHECK_EQ(raw_read_s16(kWork+0x2e),60);
+        CHECK_EQ(raw_read_s16(kWork+0x30),64);
+        clear_fake_writes();
+        nds_sonic_mania_water_after(kWork); // repeated return / presentation
+        nds_sonic_mania_water_before(kWork);
+        nds_sonic_mania_water_after(kWork); // stable underwater
+        CHECK_EQ(g_write_calls,0);
+        emit_tick(kWork, [] {});
+        CHECK_EQ(raw_read_s16(kWork+0x34),66);
+        water(false);
+        emit_tick(kWork, [] {});
+        CHECK_EQ(raw_read_s16(kWork+0x34),78);
+        for (int entry_vy : {-1025,-1024,-1,0,500}) {
+            begin_test(kSonicPhysicsManiaStyle);
+            set_u8(kWork + 0x324, character);
+            set_u16(kWork + 0x420,1);
+            set_u16(kWork + 0x422,1);
+            emit_tick(kWork,air);
+            set_s16(kWork+0x2e,-802);
+            set_s16(kWork+0x30,640);
+            water(true);
+            CHECK_EQ(raw_read_s16(kWork+0x2e),-401);
+            CHECK_EQ(raw_read_s16(kWork+0x30),160);
+            set_s16(kWork+0x30,entry_vy);
+            water(false);
+            CHECK_EQ(raw_read_s16(kWork+0x30),entry_vy >= -1024 ? entry_vy*2 : entry_vy);
+            CHECK_EQ(raw_read_s16(kWork+0x2e),-401);
+        }
+    }
+    // Stock ramp impulse stays intact all the way up. When the native
+    // callback is still the plain air state and gravity alone accounts for
+    // the downward velocity, its subsequent water entry belongs to Mania.
+    for (bool altered : {false,true}) {
+        begin_test(kSonicPhysicsManiaStyle);
+        emit_tick(kWork, [] {});
+        emit_tick(kWork, [&] { air(); set_u32(kWork+0x32c, base|2);
+                               set_s16(kWork+0x30,-700); });
+        CHECK_EQ(raw_read_s16(kWork+0x30),-658); // untouched native launch
+        emit_tick(kWork,[&] { air(); set_s16(kWork+0x2e,800);
+                              set_s16(kWork+0x30,214); });
+        CHECK_EQ(raw_read_s16(kWork+0x30),256);
+        if (altered) set_s16(kWork+0x30,213); // scripted displacement
+        nds_sonic_mania_water_before(kWork);
+        set_u32(kWork+0x32c,base|2|kCharFlagInWater);
+        set_s16(kWork+0x30,0); // stock water callback
+        nds_sonic_mania_water_after(kWork);
+        CHECK_EQ(raw_read_s16(kWork+0x30),altered ? 0 : 64);
+        CHECK_EQ(raw_read_s16(kWork+0x2e),altered ? 800 : 400);
+    }
+    begin_test(kSonicPhysicsManiaStyle);
+    emit_tick(kWork, [] {});
+    set_s16(kWork + 0x2eu, 400);
+    set_s16(kWork + 0x30u, 256);
+    nds_sonic_mania_water_before(kWork);
+    change_style(kSonicPhysicsOriginal);
+    change_style(kSonicPhysicsManiaStyle);
+    set_u32(kWork + 0x32cu, base | kCharFlagInWater);
+    set_s16(kWork + 0x30u, 0);
+    clear_fake_writes();
+    nds_sonic_mania_water_after(kWork);
+    CHECK_EQ(g_write_calls, 0);
+    CHECK_EQ(raw_read_s16(kWork + 0x2eu), 400);
+    CHECK_EQ(raw_read_s16(kWork + 0x30u), 0);
+    for (bool from_wall : {false,true}) {
+        begin_test(kSonicPhysicsManiaStyle, kWork, 1024);
+        if (from_wall) {
+            set_u8(kWork + 0x01, 0x30);
+            emit_tick(kWork, [] {});
+        }
+        set_u8(kWork + 0x01,0x21);
+        emit_tick(kWork, [] {});
+        const int ground = raw_read_s16(kWork + 0x34);
+        set_s16(kWork + 0x2e, 480);
+        water(true);
+        CHECK_EQ(raw_read_s16(kWork + 0x2e), 240);
+        CHECK(std::abs(raw_read_s16(kWork + 0x34) - (from_wall ? ground : ground / 2)) <= 1);
+    }
+    begin_test(kSonicPhysicsOriginal);
+    set_s16(kWork + 0x30, 500);
+    water(true);
+    CHECK_EQ(raw_read_s16(kWork + 0x30),0);
+    CHECK_EQ(g_write_calls,0);
+    begin_test(kSonicPhysicsManiaStyle);
+    emit_tick(kWork, [] {});
+    set_u32(kWork+0x68,0x02348350u); // authored movement
+    set_s16(kWork+0x2e,401);
+    clear_fake_writes();
+    water(true);
+    CHECK_EQ(g_write_calls,0);
+    CHECK_EQ(raw_read_s16(kWork+0x2e),401);
+}
 struct ProgramSample {
     int32_t x = 0;
     int32_t y = 0;
@@ -799,8 +1092,11 @@ void write_u32(uint32_t address, uint32_t value) {
 }
 uint64_t tick() { return g_tick; }
 int physics_style() { return g_style; }
+uint16_t jump_mask() { return g_jump_mask; }
 
 } // namespace sonic_mania_platform
+
+#include "sonic_player_mania_grip_cases.inc"
 
 int main() {
     test_original_no_writes_exact();
@@ -809,7 +1105,13 @@ int main() {
     test_raw_jump_rises();
     test_skipped_callback_and_skip_integration();
     test_transition_cleanup_and_intro_latch();
+    test_style_and_state_load_boundaries();
+    test_configured_jump_mask();
     test_special_exit_collision_and_ledge_fall();
+    test_dry_reference_edges();
+    test_dry_wall_grip();
+    test_mania_dropdash();
+    test_water_physics();
     test_presentation_independence();
     if (failures) {
         std::fprintf(stderr, "sonic_player_mania_runtime_test: %d failure(s)\n",

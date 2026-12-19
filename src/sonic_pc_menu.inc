@@ -355,6 +355,13 @@ int runtime_menu_set_value(void* context,const RecompRuntimeUiItem* item,int val
         *preference = value;
         return 1;
     }
+    if (preference == &g_sonic_pc.physics) {
+        if (value != *preference) {
+            sonic_mania_reset_for_style_change();
+            *preference = value;
+        }
+        return 1;
+    }
     const auto previous = g_sonic_pc;
     if (preference == &g_sonic_pc.internal_resolution && value != *preference) {
         if (!state->apply_internal_resolution ||
@@ -375,7 +382,6 @@ int runtime_menu_set_value(void* context,const RecompRuntimeUiItem* item,int val
     if (preference == &g_sonic_pc.hud_inset ||
         preference == &g_sonic_pc.audio_output || preference == &g_sonic_pc.audio_volume ||
         preference == &g_sonic_pc.trick_button_jumps ||
-        preference == &g_sonic_pc.physics ||
         preference == &g_sonic_pc.continuous_camera ||
         preference == &g_sonic_pc.centralize_camera ||
         preference == &g_sonic_pc.camera_fov ||

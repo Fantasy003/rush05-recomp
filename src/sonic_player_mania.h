@@ -37,6 +37,67 @@ inline constexpr int32_t kJumpForce = 1720 * 256;
 inline constexpr int32_t kRisingDragCeiling = -1024 * 256;
 inline constexpr int32_t kLandingSpeedCap = 24 * 256 * 256;
 inline constexpr int32_t kDefaultTerminal = 3840 * 256; // Rush stock cap
+// Normal Sonic tuning in Q16. Underwater is a distinct profile: slope
+// forces, reverse-roll braking and the rising horizontal drag range stay
+// unchanged. Blaze uses Sonic's profile only for ordinary Mania movement.
+struct Tuning {
+    int32_t top, ground_accel, coast, skid, roll_friction, air_accel;
+    int32_t gravity, jump_force, jump_cap;
+};
+inline constexpr Tuning kDry{
+    kTopSpeed, kGroundAcceleration, kGroundDeceleration, kSkidSpeed,
+    kRollFriction, kAirAcceleration, kAirGravity, kJumpForce, kJumpCap};
+inline constexpr Tuning kWet{
+    0x30000, 0x600, 0x600, 0x4000, 0x300, 0xC00,
+    0x1000, 0x39000, 0x20000}; // launch = 3.5 + 1/16 px/tick
+inline constexpr uint32_t kCharFlagInWater = 0x04000000u; // work+0x32C
+inline constexpr int32_t kMaxGuestSpeed = 32767 * 256;
+// Only a departure from terrain caps the vertical tangent, not free fall.
+inline int32_t ledge_vertical(int32_t y) {
+    constexpr int32_t max = 16 * 65536;
+    return y > max ? max : (y < -max ? -max : y);
+}
+
+// A quarter turn of a 512-amplitude sine, truncated before reducing to
+// signed Q8. Derived from the angle definition; this preserves the negative
+// rounding of the reference, including jumps on shallow downward slopes.
+inline constexpr int16_t kQuarterSineQ9[] = {
+    0, 12, 25, 37, 50, 62, 75, 87, 99, 112, 124, 136, 148, 160, 172, 184,
+    195, 207, 218, 230, 241, 252, 263, 273, 284, 294, 304, 314, 324, 334, 343, 353,
+    362, 370, 379, 387, 395, 403, 411, 418, 425, 432, 439, 445, 451, 457, 462, 468,
+    473, 477, 482, 486, 489, 493, 496, 499, 502, 504, 506, 508, 509, 510, 511, 511, 512
+};
+inline int32_t mania_sine_q8(uint8_t angle) {
+    const unsigned phase = angle & 63u;
+    const int32_t mag = kQuarterSineQ9[(angle & 64u) ? 64u - phase : phase];
+    return (angle & 128u) ? -((mag + 1) / 2) : mag / 2;
+}
+// The floor/wall boundary has hysteresis. A 45-degree face can still be
+// floor when approached from level ground, or wall when coming from a wall.
+// This classifies floor-specific roll/water rules. Actual terrain contacts
+// and authored moves remain native to Rush.
+enum class ContactSurface { Floor, RightWall, Roof, LeftWall };
+inline ContactSurface contact_surface_step(ContactSurface prev, uint8_t a) {
+    switch (prev) {
+        case ContactSurface::Floor:
+            if (a > 0x22 && a < 0x80) return ContactSurface::RightWall;
+            if (a > 0x80 && a < 0xde) return ContactSurface::LeftWall;
+            break;
+        case ContactSurface::RightWall:
+            if (a < 0x1e) return ContactSurface::Floor;
+            if (a > 0x62) return ContactSurface::Roof;
+            break;
+        case ContactSurface::Roof:
+            if (a > 0xa2) return ContactSurface::LeftWall;
+            if (a < 0x5e) return ContactSurface::RightWall;
+            break;
+        case ContactSurface::LeftWall:
+            if (a > 0xe2) return ContactSurface::Floor;
+            if (a < 0x9e) return ContactSurface::Roof;
+            break;
+    }
+    return prev;
+}
 // Flat jump trajectories are measured on the player's raw collision position:
 // full jump rise 106.5625 px (apex 30 ticks after the press), one-tick tap rise
 // 45.3125 px (apex 19). Mania's reference telemetry shifts the reported center
@@ -123,7 +184,7 @@ struct MotionState {
 
 // One ordinary ground-frame update (acceleration/braking/coast/slope force).
 inline void ground_step(MotionState& s, uint16_t held, uint8_t angle,
-                        int32_t sin_q8) {
+                        int32_t sin_q8, const Tuning& t = kDry) {
     const bool left = (held & kHeldLeft) != 0;
     const bool right = (held & kHeldRight) != 0;
     const int32_t slope = slope_ground_delta(sin_q8);
@@ -134,22 +195,22 @@ inline void ground_step(MotionState& s, uint16_t held, uint8_t angle,
         return;
     }
 
-    if (left && s.ground_q16 > -kTopSpeed) {
+    if (left && s.ground_q16 > -t.top) {
         if (s.ground_q16 <= 0) {
-            s.ground_q16 -= kGroundAcceleration;
-        } else if (s.ground_q16 < kSkidSpeed) {
-            s.ground_q16 = -kSkidSpeed;
+            s.ground_q16 -= t.ground_accel;
+        } else if (s.ground_q16 < t.skid) {
+            s.ground_q16 = -t.skid;
         } else {
-            s.ground_q16 -= kSkidSpeed;
+            s.ground_q16 -= t.skid;
         }
     }
-    if (right && s.ground_q16 < kTopSpeed) {
+    if (right && s.ground_q16 < t.top) {
         if (s.ground_q16 >= 0) {
-            s.ground_q16 += kGroundAcceleration;
-        } else if (s.ground_q16 > -kSkidSpeed) {
-            s.ground_q16 = kSkidSpeed;
+            s.ground_q16 += t.ground_accel;
+        } else if (s.ground_q16 > -t.skid) {
+            s.ground_q16 = t.skid;
         } else {
-            s.ground_q16 += kSkidSpeed;
+            s.ground_q16 += t.skid;
         }
     }
 
@@ -168,10 +229,10 @@ inline void ground_step(MotionState& s, uint16_t held, uint8_t angle,
         }
     } else {
         if (s.ground_q16 <= 0) {
-            s.ground_q16 += kGroundDeceleration;
+            s.ground_q16 += t.coast;
             if (s.ground_q16 > 0) s.ground_q16 = 0;
         } else {
-            s.ground_q16 -= kGroundDeceleration;
+            s.ground_q16 -= t.coast;
             if (s.ground_q16 < 0) s.ground_q16 = 0;
         }
         if (s.ground_q16 > kGroundCoastSlopeThreshold ||
@@ -190,7 +251,8 @@ inline void ground_step(MotionState& s, uint16_t held, uint8_t angle,
 }
 
 // Returns true when the roll crosses zero and returns to the ground state.
-inline bool roll_step(MotionState& s, uint16_t held, int32_t sin_q8) {
+inline bool roll_step(MotionState& s, uint16_t held, int32_t sin_q8, const Tuning& t = kDry,
+                      bool on_floor = true) {
     const int32_t initial = s.ground_q16;
     const bool left = (held & kHeldLeft) != 0;
     const bool right = (held & kHeldRight) != 0;
@@ -200,14 +262,14 @@ inline bool roll_step(MotionState& s, uint16_t held, int32_t sin_q8) {
 
     if (s.ground_q16 != 0) {
         if (s.ground_q16 < 0) {
-            s.ground_q16 += kRollFriction;
+            s.ground_q16 += t.roll_friction;
             if (sin_q8 >= 0)
                 s.ground_q16 += slope_roll_low(sin_q8);
             else
                 s.ground_q16 += slope_roll_high(sin_q8);
             if (s.ground_q16 < -kRollMaxSpeed) s.ground_q16 = -kRollMaxSpeed;
         } else {
-            s.ground_q16 -= kRollFriction;
+            s.ground_q16 -= t.roll_friction;
             if (sin_q8 <= 0)
                 s.ground_q16 += slope_roll_low(sin_q8);
             else
@@ -220,7 +282,7 @@ inline bool roll_step(MotionState& s, uint16_t held, int32_t sin_q8) {
 
     const bool crossed = (s.ground_q16 >= 0 && initial <= 0) ||
                          (s.ground_q16 <= 0 && initial >= 0);
-    if (crossed) {
+    if (crossed && on_floor) {
         s.ground_q16 = 0;
         return true;
     }
@@ -229,15 +291,15 @@ inline bool roll_step(MotionState& s, uint16_t held, int32_t sin_q8) {
 
 // Air order: friction/steering uses the pre-gravity vertical velocity, then
 // gravity plus the one-time jump-release clamp/drag are applied.
-inline void air_friction(MotionState& s, uint16_t held) {
+inline void air_friction(MotionState& s, uint16_t held, const Tuning& t = kDry) {
     if (s.vy_q16 > kRisingDragCeiling && s.vy_q16 < 0) {
         s.vx_q16 -= asr32(s.vx_q16, 5);
     }
-    if ((held & kHeldLeft) != 0 && s.vx_q16 > -kTopSpeed) {
-        s.vx_q16 -= kAirAcceleration;
+    if ((held & kHeldLeft) != 0 && s.vx_q16 > -t.top) {
+        s.vx_q16 -= t.air_accel;
     }
-    if ((held & kHeldRight) != 0 && s.vx_q16 < kTopSpeed) {
-        s.vx_q16 += kAirAcceleration;
+    if ((held & kHeldRight) != 0 && s.vx_q16 < t.top) {
+        s.vx_q16 += t.air_accel;
     }
 }
 
@@ -248,13 +310,14 @@ struct AirGravityResult {
 };
 
 inline AirGravityResult air_gravity(MotionState& s, uint16_t held,
-                                    int32_t terminal_q16 = kDefaultTerminal) {
+                                    int32_t terminal_q16 = kMaxGuestSpeed, const Tuning& t = kDry,
+                                    uint16_t jump_mask = kHeldJumpMask) {
     AirGravityResult result;
-    int32_t vy = s.vy_q16 + kAirGravity;
-    if (s.jump_cap_active && (held & kHeldJumpMask) == 0u &&
-        vy < -kJumpCap) {
+    int32_t vy = s.vy_q16 + t.gravity;
+    if (s.jump_cap_active && (held & jump_mask) == 0u &&
+        vy < -t.jump_cap) {
         s.vx_q16 -= asr32(s.vx_q16, 5);
-        vy = -kJumpCap;
+        vy = -t.jump_cap;
         result.clamped = true;
         result.release_dragged = true;
     }
@@ -269,15 +332,15 @@ struct JumpVelocity {
     int32_t vy_q16 = 0;
 };
 
-// Jump velocity from ground speed and surface angle. Uses the Q12 Rush
-// sine/cosine values directly; flat angle 0 gives (ground, -1720 Q8).
+// Jump velocity from ground speed and surface angle. Both media now pass
+// Mania's signed Q8 coefficients in Q12 units; dry flat jump = -1720 Q8.
 inline JumpVelocity jump_launch(int32_t ground_q16, int16_t sin_q12,
-                                int16_t cos_q12) {
+                                int16_t cos_q12, const Tuning& t = kDry) {
     JumpVelocity result;
     const int64_t vx = static_cast<int64_t>(ground_q16) * cos_q12 +
-                       static_cast<int64_t>(kJumpForce) * sin_q12;
+                       static_cast<int64_t>(t.jump_force) * sin_q12;
     const int64_t vy = static_cast<int64_t>(ground_q16) * sin_q12 -
-                       static_cast<int64_t>(kJumpForce) * cos_q12;
+                       static_cast<int64_t>(t.jump_force) * cos_q12;
     result.vx_q16 = static_cast<int32_t>(asr64(vx, 12));
     result.vy_q16 = static_cast<int32_t>(asr64(vy, 12));
     return result;
@@ -343,6 +406,7 @@ struct DecisionInput {
     bool air_owned_before = false;
     bool continuous = true;
     bool scripted_flag_new = false;
+    uint16_t jump_mask = kHeldJumpMask;
 };
 
 struct Decision {
@@ -380,7 +444,7 @@ inline Decision decide_tick(const DecisionInput& in) {
         return d;
     }
 
-    const bool jump_press = (in.pressed & 0x0003u) != 0u;
+    const bool jump_press = (in.pressed & in.jump_mask) != 0u;
 
     if (pre_ground) {
         if (post_ground) {

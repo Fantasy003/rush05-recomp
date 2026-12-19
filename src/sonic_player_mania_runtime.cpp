@@ -11,6 +11,8 @@
 
 #include "sonic_player_mania_runtime.h"
 #include "sonic_player_mania.h"
+#include "sonic_player_mania_dropdash.h"
+#include "sonic_player_mania_spindash.h"
 #include "sonic_player_mania_platform.h"
 #include "sonic_player_trace_model.h"
 #include "sonic_pc_settings.h"
@@ -34,6 +36,7 @@ void write_u32(uint32_t address, uint32_t value) {
 }
 uint64_t tick() { return nds_event_counts().vblank9; }
 int physics_style() { return sonic_physics_style(); }
+uint16_t jump_mask() { return sonic_mania::drop_jump_mask(g_sonic_pc.trick_button_jumps != 0); }
 
 } // namespace sonic_mania_platform
 #endif
@@ -106,7 +109,24 @@ Snapshot capture(uint32_t work, uint64_t tick) {
     return s;
 }
 
+struct DryGripRelease {
+    bool pending = false;
+    uint32_t work = 0;
+    uint64_t tick = 0;
+    int32_t ground = 0;
+    bool roll = false;
+};
+
+struct TangentCorrection {
+    uint32_t work = 0;
+    int16_t dx = 0, dy = 0;
+};
+
 struct RuntimeState : MotionState {
+    DropDash drop{};
+    SpinCharge spin_charge{};
+    DryGripRelease grip{};
+    TangentCorrection tangent_correction{};
     bool have_last = false;
     uint32_t last_work = 0;
     uint64_t last_tick = 0;
@@ -121,8 +141,21 @@ struct RuntimeState : MotionState {
     uint32_t last_f32c = 0;
     uint16_t last_held = 0;
 
+    // Retain the sub-Q8 part of each ordinary dry ground displacement across
+    // contiguous movement only. Native collisions/platforms can change X/Y.
+    bool tangent_valid = false;
+    uint32_t tangent_work = 0, tangent_x = 0, tangent_y = 0;
+    int32_t rem_x = 0, rem_y = 0;
     bool pending_valid = false;
     Snapshot pending{};
+    // Captured immediately before Rush's own water check (it zeros VY
+    // on entry). Paired with its return, not guessed from a stage or Y.
+    ContactSurface surface = ContactSurface::Floor;
+    bool stock_fall_candidate = false;
+    int16_t stock_fall_vy = 0;
+    bool water_pending = false;
+    bool water_catches_fall = false;
+    Snapshot water_before{};
 
     bool patch_valid = false;
     uint32_t patch_work = 0;
@@ -158,6 +191,9 @@ void restore_patch() {
 }
 
 void clear_motion_ownership() {
+    g.drop.reset();
+    g.tangent_valid = false;
+    g.surface = ContactSurface::Floor;
     g.air_owned = false;
     g.jump_cap_active = false;
     g.control_lock = 0;
@@ -165,23 +201,13 @@ void clear_motion_ownership() {
 }
 
 void handle_disabled_mode() {
-    // Restore a still-active integration patch when the option is switched
-    // back to Original mid-tick or mid-jump, then leave no internal state.
-    restore_patch();
-    clear_motion_ownership();
-    g.scripted_ground = false;
-    g.pending_valid = false;
-    g.have_last = false;
-    g.last_work = 0;
-    g.last_tick = 0;
-    g.last_f32c = 0;
-    g.last_held = 0;
+    if (g.have_last || g.pending_valid || g.patch_valid)
+        sonic_mania_reset_for_style_change();
 }
 
 void read_trig(uint8_t angle, int16_t* sin_q12, int16_t* cos_q12) {
-    const uint32_t address = kTrigTable + static_cast<uint32_t>(angle) * 64u;
-    *sin_q12 = rs16(address);
-    *cos_q12 = rs16(address + 2u);
+    *sin_q12 = static_cast<int16_t>(mania_sine_q8(angle) * 16);
+    *cos_q12 = static_cast<int16_t>(mania_sine_q8(static_cast<uint8_t>(angle + 64)) * 16);
 }
 
 void apply_patch(uint32_t work, uint32_t mask, uint32_t forced,
@@ -215,11 +241,46 @@ void zero_raw_inputs(uint32_t work) {
     w16(work + 0x3au, 0);
 }
 
-void publish_ground(uint32_t work) {
-    w16(work + 0x34u, q16_to_q8(g.ground_q16));
+void publish_ground(uint32_t work, bool wet) {
+    g.tangent_correction = {};
+    const int16_t speed = q16_to_q8(g.ground_q16);
+    w16(work + 0x34u, speed);
     w16(work + 0x2eu, 0);
     w16(work + 0x30u, 0);
     zero_raw_inputs(work);
+    // Preserve the water bridge, nonstandard gravity and scripted integrators.
+    if (wet || r8(work + 5u) != 0 || (r16(work + 0x62u) & 15u)) {
+        g.tangent_valid = false;
+        return;
+    }
+    const uint8_t a = r8(work + 1u);
+    const uint32_t pos_x = r32(work + 0x10u), pos_y = r32(work + 0x14u);
+    if (!g.tangent_valid || g.tangent_work != work) g.rem_x = g.rem_y = 0;
+    if (pos_x != g.tangent_x) g.rem_x = 0;
+    if (pos_y != g.tangent_y) g.rem_y = 0;
+    const uint32_t trig = kTrigTable + static_cast<uint32_t>(a) * 64u;
+    auto component = [&](int q8, int q12, int32_t& rem, int16_t& correction,
+                         uint32_t field) {
+        const int32_t mag = static_cast<int32_t>(asr64(
+            static_cast<int64_t>(abs32(g.ground_q16)) * q8, 8));
+        const int32_t v = (g.ground_q16 < 0 ? -mag : mag) + rem;
+        const int16_t delta = q16_to_q8(v);
+        rem = v - static_cast<int32_t>(delta) * 256;
+        const int32_t native = asr32(static_cast<int32_t>(speed) * q12, 12);
+        correction = static_cast<int16_t>(delta - native);
+        if (correction) w16(work + field, correction);
+        return delta;
+    };
+    // 0x0206968c projects native ground speed with the Rush Q12 table;
+    // +36/+38 are one-tick movement additions cleared by that integrator.
+    // Supply only the rounding difference, not a teleport or another force.
+    auto& correction = g.tangent_correction;
+    correction.work = work;
+    g.tangent_x = pos_x + component(mania_sine_q8(static_cast<uint8_t>(a + 64)),
+                                    rs16(trig + 2), g.rem_x, correction.dx, 0x36);
+    g.tangent_y = pos_y + component(mania_sine_q8(a), rs16(trig), g.rem_y, correction.dy, 0x38);
+    g.tangent_work = work;
+    g.tangent_valid = true;
 }
 
 constexpr uint32_t kSfGroundMask = kStateFlagGrounded | kStateFlagSlope |
@@ -234,6 +295,106 @@ constexpr uint32_t kSfAirValue = kStateFlagGravity | kStateFlagDirectAngle;
 constexpr uint32_t kSfAirClampValue = kStateFlagGrounded | kStateFlagDirectAngle;
 
 } // namespace
+
+void sonic_mania_reset_for_style_change() {
+    // The menu can change the option more than once between guest ticks.
+    // Settle only our temporary integration fields; position and momentum
+    // already earned under either movement style stay with the player.
+    restore_patch();
+    const auto correction = g.tangent_correction;
+    const uint32_t work = correction.work;
+    if ((correction.dx || correction.dy) && valid_work_pointer(work) &&
+        work == r32(kPlayerWorkGlobalAddress)) {
+        if (correction.dx && rs16(work + 0x36u) == correction.dx)
+            w16(work + 0x36u, 0);
+        if (correction.dy && rs16(work + 0x38u) == correction.dy)
+            w16(work + 0x38u, 0);
+    }
+    g = {};
+}
+
+void sonic_mania_discard_for_state_load() {
+    g = {};
+}
+
+#include "sonic_player_mania_grip.inc"
+
+// Only the real player, running ordinary Mania-owned motion, can receive a
+// crossing impulse. Current/rail/boost/scripted movement stays with Rush.
+static bool water_safe(const Snapshot& s) {
+    return g.have_last && g.last_work == s.work && s.tick >= g.last_tick &&
+        s.tick - g.last_tick <= 1 && s.char_id <= 1 && s.slot == 0 &&
+        !g.scripted_ground && state_is_ordinary(s.state) &&
+        !boost_flags_active(s.sf, s.f32c) &&
+        !(s.f32c & kCharFlagScriptedAuto) && !(s.sf & kStateFlagSkipIntegration);
+}
+
+extern "C" void nds_sonic_mania_water_before(uint32_t work) {
+    g.water_pending = false;
+    if (!mana_style() || !g.have_last ||
+        (g.mode == MotionMode::None && !g.stock_fall_candidate) ||
+        g.last_work != work || !valid_work_pointer(work) ||
+        work != r32(kPlayerWorkGlobalAddress)) return;
+    const Snapshot s = capture(work, sonic_mania_platform::tick());
+    if (!water_safe(s)) return;
+    const bool owned = g.mode != MotionMode::None &&
+        (!state_is_air(s.state) || g.air_owned);
+    // Water Palace's opening ramp leaves the launch flag latched long after
+    // the arc starts falling under ordinary gravity. Do not alter its launch,
+    // but do not carry the stock "zero VY" into that free fall's water entry.
+    g.water_catches_fall = !owned && !(s.f32c & kCharFlagInWater) &&
+        g.stock_fall_candidate && state_is_air(s.state) && s.vy == g.stock_fall_vy;
+    if (owned || g.water_catches_fall) {
+        g.water_before = s;
+        g.water_pending = true;
+    }
+}
+
+extern "C" void nds_sonic_mania_water_after(uint32_t work) {
+    if (!g.water_pending) return;
+    const Snapshot s = g.water_before;
+    g.water_pending = false;
+    if (!mana_style() || work != s.work || work != r32(kPlayerWorkGlobalAddress) ||
+        s.tick != sonic_mania_platform::tick()) return;
+    // Same medium is the common path; no rewrites or second full snapshot.
+    if (!((s.f32c ^ r32(work + 0x32cu)) & kCharFlagInWater)) return;
+    const Snapshot after = capture(work, s.tick);
+    if (!water_safe(after) || s.state != after.state) return;
+
+    // Carry fractions from our last publication, except when the game
+    // changed that component (collision, ground projection, etc.).
+    auto velocity = [](int16_t actual, int32_t carried) {
+        return q16_to_q8(carried) == actual ? carried : static_cast<int32_t>(actual) * 256;
+    };
+    if (after.f32c & kCharFlagInWater) {
+        if (g.water_catches_fall) {
+            g.vx_q16 = static_cast<int32_t>(s.vx) * 256;
+            g.vy_q16 = static_cast<int32_t>(s.vy) * 256;
+            g.ground_q16 = static_cast<int32_t>(s.ground) * 256;
+            g.air_owned = true;
+            g.jump_cap_active = false;
+            g.mode = MotionMode::Air;
+        }
+        g.vx_q16 = asr32(velocity(s.vx, g.vx_q16), 1);
+        g.vy_q16 = asr32(velocity(s.vy, g.vy_q16), 2);
+        w16(work + 0x2eu, q16_to_q8(g.vx_q16));
+        w16(work + 0x30u, q16_to_q8(g.vy_q16));
+        // The reference halves ground speed only in floor collision mode;
+        // ordinary airborne movement also uses floor mode.
+        if (state_is_air(s.state) ||
+            contact_surface_step(g.surface, s.angle) == ContactSurface::Floor) {
+            g.ground_q16 = asr32(velocity(s.ground, g.ground_q16), 1);
+            w16(work + 0x34u, q16_to_q8(g.ground_q16));
+        }
+    } else {
+        const int32_t vy = velocity(s.vy, g.vy_q16);
+        if (vy != 0 && vy >= -0x40000) {
+            g.vy_q16 = vy * 2;
+            if (g.vy_q16 > kMaxGuestSpeed) g.vy_q16 = kMaxGuestSpeed;
+            w16(work + 0x30u, q16_to_q8(g.vy_q16));
+        }
+    }
+}
 
 extern "C" void nds_sonic_mania_callback_before(uint32_t work, uint32_t state) {
     if (!mana_style()) {
@@ -279,6 +440,7 @@ extern "C" void nds_sonic_mania_callback_after(uint32_t work) {
     const uint32_t prev_f32c = continuous ? g.last_f32c : 0u;
     if (!continuous) {
         clear_motion_ownership();
+        g.spin_charge = {};
         g.scripted_ground = false;
     }
 
@@ -312,6 +474,8 @@ extern "C" void nds_sonic_mania_callback_after(uint32_t work) {
     input.air_owned_before = g.air_owned;
     input.continuous = continuous;
     input.scripted_flag_new = scripted_flag_new;
+    const uint16_t jump_mask = sonic_mania_platform::jump_mask();
+    input.jump_mask = jump_mask;
 
     Decision decision = decide_tick(input);
 
@@ -426,8 +590,19 @@ extern "C" void nds_sonic_mania_callback_after(uint32_t work) {
 
     int16_t sin_q12 = 0, cos_q12 = 0;
     const uint16_t held = post.held;
+    const bool wet = (post.f32c & kCharFlagInWater) != 0;
+    const Tuning& tune = wet ? kWet : kDry;
+    const bool drop_owned = pre.slot == 0 && post.slot == 0 &&
+        pre.char_id == post.char_id && post.char_id <= 1 &&
+        !((pre.f32c | post.f32c) & (kCharFlagScriptedLaunch | kCharFlagScriptedAuto | kCharFlagBoostMask)) &&
+        !((pre.sf | post.sf) & (kStateFlagBoost | kStateFlagSkipIntegration));
+    if (!drop_owned || (decision.update != TickUpdate::AirContinue &&
+        decision.update != TickUpdate::AirJump && decision.update != TickUpdate::AirLanding)) g.drop.reset();
+    const bool on_floor = wet || contact_surface_step(g.surface, pre.angle) == ContactSurface::Floor;
 
-    switch (decision.update) {
+    if (decision.update != TickUpdate::Ground && decision.update != TickUpdate::Roll &&
+        decision.update != TickUpdate::AirLanding) g.tangent_valid = false;
+    if (!apply_dry_wall_release(pre, post, decision)) switch (decision.update) {
         case TickUpdate::Ground: {
             read_trig(pre.angle, &sin_q12, &cos_q12);
             g.vy_q16 = 0;
@@ -436,13 +611,13 @@ extern "C" void nds_sonic_mania_callback_after(uint32_t work) {
             g.jump_cap_active = false;
             if (decision.roll_entry) {
                 // Ground update runs before the roll action on entry.
-                ground_step(g, held, pre.angle, sin_q8_from_q12(sin_q12));
-                publish_ground(work);
+                ground_step(g, held, pre.angle, sin_q8_from_q12(sin_q12), tune);
+                publish_ground(work, wet);
                 apply_patch(work, kSfGroundMask, kSfGroundValue, false, 0);
                 g.mode = MotionMode::Roll;
             } else {
-                ground_step(g, held, pre.angle, sin_q8_from_q12(sin_q12));
-                publish_ground(work);
+                ground_step(g, held, pre.angle, sin_q8_from_q12(sin_q12), tune);
+                publish_ground(work, wet);
                 apply_patch(work, kSfGroundMask, kSfGroundValue, false, 0);
                 g.mode = MotionMode::Ground;
             }
@@ -454,27 +629,29 @@ extern "C" void nds_sonic_mania_callback_after(uint32_t work) {
             g.vy_q16 = 0;
             g.air_owned = false;
             g.jump_cap_active = false;
-            const bool exited = roll_step(g, held, sin_q8_from_q12(sin_q12));
-            publish_ground(work);
+            const bool exited = roll_step(g, held, sin_q8_from_q12(sin_q12), tune, on_floor);
+            publish_ground(work, wet);
             apply_patch(work, kSfGroundMask, kSfGroundValue, false, 0);
             g.mode = exited ? MotionMode::Ground : MotionMode::Roll;
             break;
         }
         case TickUpdate::AirJump: {
+            if (drop_owned && (post.pressed & jump_mask)) g.drop.jumped();
             const bool from_roll =
                 state_is_roll(pre.state) || g.mode == MotionMode::Roll;
             if (!from_roll) {
                 read_trig(pre.angle, &sin_q12, &cos_q12);
-                ground_step(g, held, pre.angle, sin_q8_from_q12(sin_q12));
+                ground_step(g, held, pre.angle, sin_q8_from_q12(sin_q12), tune);
             } else {
                 // Jumping out of a roll: roll deceleration runs first.
                 read_trig(pre.angle, &sin_q12, &cos_q12);
-                (void)roll_step(g, held, sin_q8_from_q12(sin_q12));
+                (void)roll_step(g, held, sin_q8_from_q12(sin_q12), tune, on_floor);
             }
             const JumpVelocity jump =
-                jump_launch(g.ground_q16, sin_q12, cos_q12);
+                jump_launch(g.ground_q16, sin_q12, cos_q12, tune);
             g.vx_q16 = jump.vx_q16;
             g.vy_q16 = jump.vy_q16;
+            if (!wet) g.ground_q16 = g.vx_q16;
             g.air_owned = true;
             g.jump_cap_active = true;
             g.mode = MotionMode::Air;
@@ -513,18 +690,18 @@ extern "C" void nds_sonic_mania_callback_after(uint32_t work) {
             g.air_owned = true;
             g.jump_cap_active = false;
             g.mode = MotionMode::Air;
+            if (!wet) g.vy_q16 = ledge_vertical(g.vy_q16);
             const int32_t publish_vy = g.vy_q16;
-            const int32_t terminal_q16 =
-                post.terminal > 0 ? static_cast<int32_t>(post.terminal) * 256
-                                  : kDefaultTerminal;
-            g.vy_q16 += kAirGravity;
-            if (g.vy_q16 > terminal_q16) g.vy_q16 = terminal_q16;
+            g.vy_q16 += tune.gravity;
+            if (g.vy_q16 > kMaxGuestSpeed) g.vy_q16 = kMaxGuestSpeed;
+            if (!wet) g.ground_q16 = g.vx_q16;
+            const bool direct = wet || (post.terminal > 0 && q16_to_q8(g.vy_q16) > post.terminal);
             w16(work + 0x34u, q16_to_q8(g.ground_q16));
             w16(work + 0x2eu, q16_to_q8(g.vx_q16));
-            w16(work + 0x30u, q16_to_q8(publish_vy));
+            w16(work + 0x30u, q16_to_q8(direct ? g.vy_q16 : publish_vy));
             zero_raw_inputs(work);
-            apply_patch(work, kSfAirMask, kSfAirValue, true,
-                        static_cast<int16_t>(kAirGravity / 256));
+            apply_patch(work, kSfAirMask, direct ? kSfAirClampValue : kSfAirValue,
+                        !direct, static_cast<int16_t>(tune.gravity / 256));
             break;
         }
         case TickUpdate::AirContinue: {
@@ -533,18 +710,29 @@ extern "C" void nds_sonic_mania_callback_after(uint32_t work) {
                 decision = Decision{};
                 break;
             }
+            if (g.drop.cancel_on_release((held & jump_mask) != 0)) {
+                // The charged -> ordinary-air transition spends this tick
+                // travelling with its previous velocity, without new forces.
+                if (!wet) g.ground_q16 = g.vx_q16;
+                w16(work+0x34u, q16_to_q8(g.ground_q16));
+                w16(work+0x2eu, q16_to_q8(g.vx_q16));
+                w16(work+0x30u, q16_to_q8(g.vy_q16));
+                zero_raw_inputs(work);
+                apply_patch(work,kSfAirMask,kSfAirClampValue,false,0);
+                break;
+            }
             const int32_t start_vy = g.vy_q16;
-            air_friction(g, held);
-            const int32_t terminal_q16 =
-                post.terminal > 0 ? static_cast<int32_t>(post.terminal) * 256
-                                  : kDefaultTerminal;
-            const AirGravityResult gravity =
-                air_gravity(g, held, terminal_q16);
+            air_friction(g, held, tune);
+            const AirGravityResult gravity = air_gravity(g, held, kMaxGuestSpeed, tune, jump_mask);
+            g.drop.after_air_step((post.pressed & jump_mask) != 0, (held & jump_mask) != 0,
+                                  g.vy_q16, tune.jump_cap);
+            if (!wet) g.ground_q16 = g.vx_q16;
             w16(work + 0x34u, q16_to_q8(g.ground_q16));
             w16(work + 0x2eu, q16_to_q8(g.vx_q16));
-            if (gravity.clamped) {
-                // Integration must not add gravity again on the clamp tick.
-                w16(work + 0x30u, q16_to_q8(-kJumpCap));
+            if (gravity.clamped || wet || (post.terminal > 0 && q16_to_q8(gravity.vy_q16) > post.terminal)) {
+                // Water uses the final value: do not apply Rush gravity or
+                // its stock terminal cap on top of the Mania update.
+                w16(work + 0x30u, q16_to_q8(gravity.vy_q16));
                 zero_raw_inputs(work);
                 apply_patch(work, kSfAirMask, kSfAirClampValue, false, 0);
             } else {
@@ -562,14 +750,18 @@ extern "C" void nds_sonic_mania_callback_after(uint32_t work) {
         case TickUpdate::AirLanding: {
             const int32_t landing =
                 landing_speed_q16(g.vx_q16, g.vy_q16, pre.angle);
-            g.ground_q16 = landing;
+            const bool drop = g.drop.routed && post.state == kStateRoll;
+            // RSDK touchdown sets velocity.x AND groundVel to the projected
+            // landing speed before the charged ground action runs.
+            g.ground_q16 = drop ? drop_release_velocity(landing,landing,pre.angle,g.drop.left) : landing;
+            g.drop.reset();
             g.vx_q16 = 0;
             g.vy_q16 = 0;
             g.control_lock = 0;
             g.air_owned = false;
             g.jump_cap_active = false;
-            g.mode = MotionMode::Ground;
-            publish_ground(work);
+            g.mode = drop ? MotionMode::Roll : MotionMode::Ground;
+            publish_ground(work, wet);
             apply_patch(work, kSfGroundMask, kSfGroundValue, false, 0);
             break;
         }
@@ -580,6 +772,48 @@ extern "C" void nds_sonic_mania_callback_after(uint32_t work) {
             break;
     }
 
+    // Let Rush own the native crouch/charge animation, dust, audio and its
+    // independent boost/trick actions. Only an observed charge -> roll can
+    // supply Mania's released ground speed.
+    const bool new_charge = pre.state == kSpinCrouchState && post.state == kSpinChargeState;
+    const bool spin_ok = (continuous || new_charge) && pre.slot == 0 && post.slot == 0 &&
+        pre.char_id == post.char_id && !g.scripted_ground && !scripted_flag_new &&
+        (pre.sf & post.sf & kStateFlagGrounded) &&
+        !((pre.sf | post.sf) & (kStateFlagSkipIntegration | kStateFlagBoost)) &&
+        !((pre.f32c | post.f32c) & (kCharFlagScriptedAuto | kCharFlagBoostMask |
+                                     kCharFlagScriptedLaunch));
+    const auto launch = g.spin_charge.step(spin_ok, work, post.char_id, tick,
+        pre.state, post.state, post.held, post.pressed, post.ground);
+    if (launch) {
+        g.ground_q16 = launch;
+        g.mode = MotionMode::Roll;
+        g.air_owned = false;
+        g.jump_cap_active = false;
+        g.control_lock = 0;
+        publish_ground(work, wet);
+        apply_patch(work, kSfGroundMask, kSfGroundValue, false, 0);
+    }
+
+    // Only the returning, unassisted part of a stock ramp arc may hand
+    // off on an actual water edge. Confirm that the native integrator
+    // advanced downward speed by exactly the supplied gravity afterward.
+    g.stock_fall_candidate = decision.update == TickUpdate::None &&
+        continuous && !scripted_flag_new && state_is_air(pre.state) &&
+        state_is_air(post.state) && post.vy > 0 && post.gravity > 0 &&
+        (post.sf & (kStateFlagGrounded | kStateFlagGravity |
+                    kStateFlagSkipIntegration)) == kStateFlagGravity &&
+        (post.f32c & kCharFlagScriptedLaunch) &&
+        !boost_flags_active(post.sf, post.f32c) &&
+        !(post.f32c & kCharFlagScriptedAuto);
+    if (g.stock_fall_candidate) {
+        int32_t vy = static_cast<int32_t>(post.vy) + post.gravity;
+        if (post.terminal > 0 && vy > post.terminal) vy = post.terminal;
+        g.stock_fall_vy = static_cast<int16_t>(vy > 32767 ? 32767 : vy);
+    }
+    if (g.mode == MotionMode::Ground || g.mode == MotionMode::Roll)
+        g.surface = contact_surface_step(g.surface, post.angle);
+    else
+        g.surface = ContactSurface::Floor;
     g.have_last = true;
     g.last_work = work;
     g.last_tick = tick;
@@ -595,4 +829,10 @@ extern "C" void nds_sonic_mania_integrate_after(uint32_t work) {
     if (g.patch_valid && (work == g.patch_work || !valid_work_pointer(work))) {
         restore_patch();
     }
+    // Native integration consumed the one-tick correction. Do not touch it
+    // on a later style change, even if a native value happens to match.
+    if (g.tangent_correction.work == work) g.tangent_correction = {};
 }
+
+#include "sonic_player_drop_bridge.inl"
+#include "sonic_player_mania_drop_visual.inc"

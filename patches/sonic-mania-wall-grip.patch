@@ -1,0 +1,23 @@
+--- a/runner/src/tier3.cpp
++++ b/runner/src/tier3.cpp
+@@ -32,4 +32,5 @@
+ #include "emu_profile.h"
+ #include "sonic_jump_input.h"
++#include "sonic_player_mania_grip.h"
+ #include "sonic_pc_settings.h"
+ #include "sonic_player_trace.h"
+@@ -476,4 +477,5 @@
+         static constexpr auto hook_pages = [] {
+             std::array<bool, 1024> pages{};
++            pages[(0x02347158u >> 12) & 1023u] = true;
+             for (const uint32_t addr : {0x02334dccu, 0x0206a5ecu, 0x02339dd4u,
+                                        0x02343decu, 0x02068e68u, 0x0206bad0u,
+@@ -526,4 +528,8 @@
+                 case 0x02343df8u:
+                     if (opcode == 0xe5941058u) nds_sonic_restore_render_origin();
++                    break;
++                case 0x02347158u:
++                    if (opcode == 0xe3510e1eu)
++                        ic.R[1] = nds_sonic_mania_grip_gate(ic.R[0], ic.R[1]);
+                     break;
+                 // Interpreter fallback for the player trace/movement hooks,

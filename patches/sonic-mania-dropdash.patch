@@ -1,0 +1,21 @@
+--- a/runner/src/tier3.cpp
++++ b/runner/src/tier3.cpp
+@@ -484,6 +484,7 @@
+                                        0x0206c528u, 0x0206c52cu, 0x0206c540u,
+                                        0x023448bcu})
+                 pages[(addr >> 12) & 1023u] = true;
++            pages[(0x0234a6c8u >> 12) & 1023u] = true;
+             return pages;
+         }();
+         const bool sonic_arm = !thumb && g_nds_active == NDS_ARM9 &&
+@@ -541,6 +542,10 @@
+                 case 0x023448bcu:
+                     if (opcode == 0xeb00064bu)
+                         nds_sonic_mania_water_before(ic.R[4]);
++                    break;
++                case 0x0234a6c8u:
++                    if (opcode == 0xe12fff31u)
++                        ic.R[1] = nds_sonic_mania_drop_landing(ic.R[5], ic.R[1]);
+                     break;
+                 case 0x023448c0u:
+                     if (opcode == 0xe1a00004u)

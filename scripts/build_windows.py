@@ -95,6 +95,12 @@ def apply_patches(nds, ui):
         (nds, "sonic-water-surface.patch"),
         (nds, "sonic-special-hud-transparency.patch"),
         (nds, "sonic-special-stage-return.patch"),
+        (nds, "sonic-mania-water.patch"),
+        (nds, "sonic-mania-lifecycle.patch"),
+        (nds, "sonic-mania-wall-grip.patch"),
+        (nds, "sonic-mania-dropdash.patch"),
+        (nds, "sonic-mania-ordinary-roll.patch"),
+        (nds, "sonic-mania-drop-visual.patch"),
         (ui, "recomp-ui.patch"),
     )
     for checkout, name in patches:
@@ -279,6 +285,14 @@ def patch_recompiled_camera_origin_hooks(title_banks):
         "02339EA4": ("bl 0x0233b684", "nds_sonic_latch_render_origin", (), None),
         "02343DEC": ("bl 0x02345aa8", "nds_sonic_begin_native_camera", (), None),
         "02343DF8": ("ldr r1,[r4,#0x58]", "nds_sonic_restore_render_origin", (), None),
+        "0234A6C8": ("blx r1", "nds_sonic_mania_drop_landing", (5, 1), 1),
+        "0206A57C": ("ldr r1,[r15,#0x468]", "nds_sonic_drop_visual_angle", (10, 9, 0), 0),
+        "0206A5CC": ("add r0,r13,#0x90", "nds_sonic_drop_visual_scale_x", (10, 9, 1), 1),
+        "0206A5D0": ("mov r3,#0x1000", "nds_sonic_drop_visual_scale_y", (10, 9, 2), 2),
+        "0234B2A0": ("ands r0,r0,#0x80", "nds_sonic_mania_roll_down", (4, 0), 0),
+        "0234C168": ("ands r0,r0,#0x80", "nds_sonic_mania_roll_down", (4, 0), 0),
+        "0234BDB8": ("cmps r2,#0x80", "nds_sonic_mania_roll_selector", (4, 2), 2),
+        "02347158": ("cmps r1,#0x1e0", "nds_sonic_mania_grip_gate", (0, 1), 1),
         "02350230": ("ldr r1,[r1,#0x10]", "nds_sonic_portal_anchor", (1, 5), 1),
         "02350330": ("ldr r2,[r0,#0x14]", "nds_sonic_portal_anchor", (0, 5), 0),
         "023503A0": ("ldr r2,[r0,#0x14]", "nds_sonic_portal_anchor", (0, 5), 0),
@@ -327,12 +341,16 @@ def patch_recompiled_player_trace_hooks(title_banks):
     # 0x0206C540 follows that optional integration call. Install hooks at all
     # four verified ARM sites with the camera-style cooperative yield guards.
     sites = {
+        # Paired calls bracket the native overlay-0 water check in builds
+        # that statically compile this range; tier3 handles interpreted code.
+        "023448BC": ("bl 0x023461f0", "nds_sonic_mania_water_before", (4,)),
+        "023448C0": ("mov r0,r4", "nds_sonic_mania_water_after", (4,)),
         "0204C25C": ("ldr r0,[r15,#0x2c4]", "nds_sonic_test_stage_character_hook", ()),
         "0206C528": ("blx r1", "nds_sonic_player_callback_before", (5, 1)),
         "0206C52C": ("ldr r0,[r5,#0x58]", "nds_sonic_player_callback_after", (5,)),
         "0206C540": ("ldr r0,[r15,#0x1b8]", "nds_sonic_player_integrate_after", (5,)),
     }
-    count = 0
+    installed = set()
     for body in sorted(title_banks.glob("*_[0-9][0-9].c")):
         if "arm9" not in body.stem.split("_"):
             continue
@@ -353,7 +371,7 @@ def patch_recompiled_player_trace_hooks(title_banks):
                 if updated.count(entry) != occurrences:
                     raise ValueError(f"Unexpected player trace hook site at {pc} in {body.name}")
                 updated = updated.replace(injected, entry).replace(entry, injected)
-                count += occurrences
+                installed.add(pc)
                 found = True
             declaration = f"extern void {hook}({types});"
             if found and declaration not in updated:
@@ -361,7 +379,7 @@ def patch_recompiled_player_trace_hooks(title_banks):
                     f'#include "runtime_arm.h"\n{declaration}\n', 1)
         if updated != source:
             body.write_text(updated, encoding="utf-8", newline="\n")
-    return count
+    return installed
 
 
 def patch_recompiled_gimmick_culling(title_banks):
@@ -552,9 +570,11 @@ def build(options):
     patched_gimmick_culling = patch_recompiled_gimmick_culling(title_banks)
     print(f"Camera gimmick visibility hooks: {patched_gimmick_culling}", flush=True)
     patched_player_trace = patch_recompiled_player_trace_hooks(title_banks)
-    if patched_player_trace != len(("0204C25C", "0206C528", "0206C52C", "0206C540")):
-        raise ValueError(f"Expected 4 player hook sites, patched {patched_player_trace}")
-    print(f"Player trace hooks: {patched_player_trace}", flush=True)
+    required = {"0204C25C", "0206C528", "0206C52C", "0206C540"}
+    if missing := required - patched_player_trace:
+        raise ValueError(f"Missing main player hook sites: {sorted(missing)}")
+    # Overlay coverage varies by build. Uncompiled water sites use tier3.
+    print(f"Player trace hooks: {sorted(patched_player_trace)}", flush=True)
 
     runner_build = workspace / "runner-build"
     run(str(cmake), "-S", str(nds / "runner"), "-B", str(runner_build), *cmake_options,
