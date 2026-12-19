@@ -28,6 +28,7 @@ struct SonicPcPreferences {
     int dual_monitors_inverted = 0;
     int performance_governor = 1;
     int trick_button_jumps = 1;
+    int physics = 0;       // 0 Original, 1 Mania-style (Sonic and Blaze)
     int continuous_camera = 0;
     int centralize_camera = 1;
     int camera_fov = 0;
@@ -49,12 +50,29 @@ inline constexpr std::array<uint16_t, 8> kSonicRasterHeights{
 inline constexpr std::array<int, 5> kSonicHudInsets{0, 8, 16, 24, 32};
 inline constexpr std::array<int, 5> kSonicLcdGaps{0, 8, 16, 32, 64};
 inline constexpr std::array<int, 3> kSonicDisplayRates{30, 60, 120};
+inline constexpr int kSonicPhysicsOriginal = 0;
+inline constexpr int kSonicPhysicsManiaStyle = 1;
+inline constexpr int kSonicPhysicsStyleCount = 2;
+inline constexpr const char* kSonicPhysicsStyleLabels[kSonicPhysicsStyleCount] = {
+    "Original", "Mania-style"
+};
+// The physics option applies to both playable characters (0 Sonic, 1 Blaze).
+inline constexpr int kSonicPlayableCharacterCount = 2;
 inline constexpr int kSonicMaxVolume = 100;
 inline constexpr int kSonic720pPreset = 4;
 inline constexpr std::array<uint16_t, 3> kSonicAspectWidths{256, 342, 448};
 struct SonicAspectRatio { int width, height; };
 inline constexpr std::array<SonicAspectRatio, 3> kSonicAspectRatios{{{4, 3}, {16, 9}, {21, 9}}};
 extern SonicPcPreferences g_sonic_pc;
+inline int sonic_physics_style() {
+    const int style = g_sonic_pc.physics;
+    return style >= 0 && style < kSonicPhysicsStyleCount ? style : kSonicPhysicsOriginal;
+}
+inline int sonic_physics_style_for_character(int character) {
+    if (character < 0 || character >= kSonicPlayableCharacterCount)
+        return kSonicPhysicsOriginal;
+    return sonic_physics_style();
+}
 inline int sonic_texture_raster_preset() {
     return g_sonic_pc.hd_textures && g_sonic_pc.internal_resolution < kSonic720pPreset
         ? kSonic720pPreset : g_sonic_pc.internal_resolution;

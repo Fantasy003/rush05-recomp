@@ -87,6 +87,7 @@ def apply_patches(nds, ui):
         (nds, "sonic-world-map-and-steam.patch"),
         (nds, "sonic-world-map-interface.patch"),
         (nds, "sonic-steam-outlet.patch"),
+        (nds, "sonic-player-trace.patch"),
         (ui, "recomp-ui.patch"),
     )
     for checkout, name in patches:
@@ -108,6 +109,11 @@ def apply_patches(nds, ui):
     finder.write_text(source.replace(anchor, guard + anchor), encoding="utf-8")
     for source in (PROJECT / "src").iterdir():
         shutil.copyfile(source, nds / "runner/src" / source.name)
+    tests_dir = PROJECT / "tests"
+    if tests_dir.is_dir():
+        for source in tests_dir.iterdir():
+            if source.is_file():
+                shutil.copyfile(source, nds / "runner/tests" / source.name)
     runner = nds / "runner"
     shutil.copyfile(PROJECT / "cmake/Rush05Runner.cmake", runner / "Rush05Runner.cmake")
     with (runner / "CMakeLists.txt").open("a", encoding="utf-8") as cmake:
@@ -300,6 +306,53 @@ def patch_recompiled_camera_origin_hooks(title_banks):
     return count
 
 
+def patch_recompiled_player_trace_hooks(title_banks):
+    # The fixed-ARM9 update at 0x0206C3D0 is shared by several tasks. The
+    # trace/movement hooks gate on work == [0x0236AC60] at runtime.
+    # 0x0204C25C is the private test-only stage-character selector hook (env +
+    # arm file gated). 0x0206C528 is the state-callback call site (blx r1,
+    # r0 = r5 = work, r1 = [work+0x68]); 0x0206C52C follows the callback (or
+    # its skip paths) and precedes the optional 0x020694B0 integration call;
+    # 0x0206C540 follows that optional integration call. Install hooks at all
+    # four verified ARM sites with the camera-style cooperative yield guards.
+    sites = {
+        "0204C25C": ("ldr r0,[r15,#0x2c4]", "nds_sonic_test_stage_character_hook", ()),
+        "0206C528": ("blx r1", "nds_sonic_player_callback_before", (5, 1)),
+        "0206C52C": ("ldr r0,[r5,#0x58]", "nds_sonic_player_callback_after", (5,)),
+        "0206C540": ("ldr r0,[r15,#0x1b8]", "nds_sonic_player_integrate_after", (5,)),
+    }
+    count = 0
+    for body in sorted(title_banks.glob("*_[0-9][0-9].c")):
+        if "arm9" not in body.stem.split("_"):
+            continue
+        source = body.read_text(encoding="utf-8")
+        updated = source
+        for pc, (instruction, hook, registers) in sites.items():
+            arguments = ", ".join(f"g_cpu.R[{reg}]" for reg in registers)
+            types = ", ".join("uint32_t" for _ in registers)
+            found = False
+            for printed_pc in sorted({pc.lower(), pc}):
+                marker = f"/* {pc}  {printed_pc} A {instruction} */"
+                occurrences = source.count(marker)
+                if not occurrences:
+                    continue
+                entry = (f"{marker}\n    g_cpu.R[15] = 0x{pc}u;\n"
+                         "    if (runtime_should_yield()) return;\n")
+                injected = f"{entry}    {hook}({arguments});\n"
+                if updated.count(entry) != occurrences:
+                    raise ValueError(f"Unexpected player trace hook site at {pc} in {body.name}")
+                updated = updated.replace(injected, entry).replace(entry, injected)
+                count += occurrences
+                found = True
+            declaration = f"extern void {hook}({types});"
+            if found and declaration not in updated:
+                updated = updated.replace('#include "runtime_arm.h"\n',
+                    f'#include "runtime_arm.h"\n{declaration}\n', 1)
+        if updated != source:
+            body.write_text(updated, encoding="utf-8", newline="\n")
+    return count
+
+
 def patch_recompiled_gimmick_culling(title_banks):
     sites = {
         "02032924": ("add r1,r13,#0x50", 1, "_r_", "nds_sonic_piston_tile_position_matrix",
@@ -483,6 +536,10 @@ def build(options):
     print(f"Camera origin hooks: {patched_origin_hooks}", flush=True)
     patched_gimmick_culling = patch_recompiled_gimmick_culling(title_banks)
     print(f"Camera gimmick visibility hooks: {patched_gimmick_culling}", flush=True)
+    patched_player_trace = patch_recompiled_player_trace_hooks(title_banks)
+    if patched_player_trace != len(("0204C25C", "0206C528", "0206C52C", "0206C540")):
+        raise ValueError(f"Expected 4 player hook sites, patched {patched_player_trace}")
+    print(f"Player trace hooks: {patched_player_trace}", flush=True)
 
     runner_build = workspace / "runner-build"
     run(str(cmake), "-S", str(nds / "runner"), "-B", str(runner_build), *cmake_options,

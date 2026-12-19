@@ -1,0 +1,47 @@
+diff --git a/runner/src/tier3.cpp b/runner/src/tier3.cpp
+index f30477b..533cbc0 100644
+--- a/runner/src/tier3.cpp
++++ b/runner/src/tier3.cpp
+@@ -32,6 +32,7 @@
+ #include "emu_profile.h"
+ #include "sonic_jump_input.h"
+ #include "sonic_pc_settings.h"
++#include "sonic_player_trace.h"
+ 
+ using armv4t::CPUState;
+ using armv4t::Interpreter;
+@@ -476,7 +477,8 @@ void tier3_run(uint32_t /*entry*/) {
+             for (const uint32_t addr : {0x02334dccu, 0x0206a5ecu, 0x02339dd4u,
+                                        0x02343decu, 0x02068e68u, 0x0206bad0u,
+                                        0x02032924u, 0x0206c420u, 0x02323004u,
+-                                       0x023084d8u, 0x0231a880u})
++                                       0x023084d8u, 0x0231a880u, 0x0204c25cu,
++                                       0x0206c528u, 0x0206c52cu, 0x0206c540u})
+                 pages[(addr >> 12) & 1023u] = true;
+             return pages;
+         }();
+@@ -513,6 +515,24 @@ void tier3_run(uint32_t /*entry*/) {
+                 case 0x02343df8u:
+                     if (opcode == 0xe5941058u) nds_sonic_restore_render_origin();
+                     break;
++                // Interpreter fallback for the player trace/movement hooks,
++                // mirroring the maintained generated-bank insertion.
++                case 0x0204c25cu:
++                    if (opcode == 0xe59f02c4u)
++                        nds_sonic_test_stage_character_hook();
++                    break;
++                case 0x0206c528u:
++                    if (opcode == 0xe12fff31u)
++                        nds_sonic_player_callback_before(ic.R[5], ic.R[1]);
++                    break;
++                case 0x0206c52cu:
++                    if (opcode == 0xe5950058u)
++                        nds_sonic_player_callback_after(ic.R[5]);
++                    break;
++                case 0x0206c540u:
++                    if (opcode == 0xe59f01b8u)
++                        nds_sonic_player_integrate_after(ic.R[5]);
++                    break;
+                 }
+             }
+             if (g_nds_active == NDS_ARM9 && !g_sonic_pc.trick_button_jumps)
