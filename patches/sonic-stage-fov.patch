@@ -1,0 +1,134 @@
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -5393,6 +5393,7 @@
+         const bool wants_blending = frame_rate >= 2 || (frame_rate == 1 && legacy_interpolation);
+         if (sonic_menu_paused || turbo_active || frame_rate == 0)
+             sonic_reset_history(presentation);
++        static int centered_fov = 100;
+         if (!sonic_menu_paused) {
+             if (sonic_rom) continuous_camera.normalize_special_stage_return();
+             const bool was_continuous = continuous_camera.active();
+@@ -5403,9 +5404,24 @@
+                 g_sonic_pc.continuous_camera && g_sonic_pc.centralize_camera,
+                 g_sonic_pc.continuous_camera ? sonic_camera_fov_percent(g_sonic_pc.camera_fov) : 100,
+                 nds_gpu3d_output_width());
++            const int old_centered_fov = centered_fov;
++            centered_fov = 100;
++            if (sonic_rom && !continuous_camera.active() && g_sonic_pc.continuous_camera &&
++                g_sonic_pc.screen_mode && !presentation.separate && !presentation.gl_top &&
++                g_sonic_pc.camera_fov &&
++                (bus_debug_read8(9, 0x022c457du) == 2u ||
++                 (bus_debug_read8(9, 0x022c4578u) & 0x40u))) {
++                const auto scene = sonic_current_scene();
++                if (scene == SonicScene::BossBattle || scene == SonicScene::SpecialStagePlay) {
++                    centered_fov = sonic_camera_fov_percent(g_sonic_pc.camera_fov);
++                    const auto scale = sonic_camera_axis_scale(256, centered_fov);
++                    nds_gpu3d_set_stage_view_scale(scale, scale, true);
++                }
++            }
+             if (was_continuous != continuous_camera.active() ||
+                 was_centered != continuous_camera.centered() ||
+-                previous_fov != continuous_camera.fov_percent()) {
++                previous_fov != continuous_camera.fov_percent() ||
++                old_centered_fov != centered_fov) {
+                 sonic_reset_history(presentation);
+                 blend_cache.lcd_mask = 0;
+             }
+--- a/runner/src/gpu3d.h
++++ b/runner/src/gpu3d.h
+@@ -160,7 +160,7 @@
+ void nds_gpu3d_set_guest_wide_projection(bool enabled);
+ bool nds_gpu3d_guest_wide_projection();
+ bool nds_gpu3d_projection_has_perspective();
+-void nds_gpu3d_set_stage_view_scale(uint16_t horizontal, uint16_t vertical);
++void nds_gpu3d_set_stage_view_scale(uint16_t horizontal, uint16_t vertical, bool centered = false);
+ const uint32_t* nds_gpu3d_wide_line(int line);
+ const uint32_t* nds_gpu3d_wide_attr_line(int line);
+ 
+--- a/runner/src/gpu3d.cpp
++++ b/runner/src/gpu3d.cpp
+@@ -1438,8 +1438,8 @@
+     return g_nds.GPU.GPU3D.GetGuestWideProjection();
+ }
+ 
+-void nds_gpu3d_set_stage_view_scale(uint16_t horizontal, uint16_t vertical) {
+-    g_nds.GPU.GPU3D.SetStageViewScale(horizontal, vertical);
++void nds_gpu3d_set_stage_view_scale(uint16_t horizontal, uint16_t vertical, bool centered) {
++    g_nds.GPU.GPU3D.SetStageViewScale(horizontal, vertical, centered);
+ }
+ 
+ bool nds_gpu3d_projection_has_perspective() {
+--- a/runner/vendor/melonds/GPU3D.h
++++ b/runner/vendor/melonds/GPU3D.h
+@@ -116,7 +116,7 @@
+     void SetRenderWidth(u32 width) noexcept;
+     [[nodiscard]] u32 GetRenderWidth() const noexcept { return RenderWidth; }
+     void SetGuestWideProjection(bool enable) noexcept;
+-    void SetStageViewScale(u16 horizontal, u16 vertical) noexcept;
++    void SetStageViewScale(u16 horizontal, u16 vertical, bool centered) noexcept;
+     [[nodiscard]] bool GetGuestWideProjection() const noexcept { return GuestWideProjection; }
+     [[nodiscard]] bool RenderFrameHasPerspectiveProjection() const noexcept;
+     u32* GetLine(int line) noexcept;
+@@ -215,6 +215,7 @@
+     // Host-only inverse viewport scale, in Q16, applied before clipping.
+     u32 StageViewInverseX = 0x10000;
+     u32 StageViewInverseY = 0x10000;
++    bool StageViewCentered = false;
+ 
+ public:
+     FIFO<CmdFIFOEntry, 256> CmdFIFO {};
+--- a/runner/vendor/melonds/GPU3D.cpp
++++ b/runner/vendor/melonds/GPU3D.cpp
+@@ -1421,6 +1421,14 @@
+         Viewport[4] < 256 || Viewport[5] < 191)
+         return;
+ 
++    if (StageViewCentered)
++    {
++        // Boss arenas and Special Stages use their own centered camera.
++        position[0] = static_cast<s32>(s64(position[0]) * StageViewInverseX >> 16);
++        position[1] = static_cast<s32>(s64(position[1]) * StageViewInverseY >> 16);
++        return;
++    }
++
+     // The game supplies geometry relative to the upper-left camera origin.
+     // In homogeneous clip space that corner is (-w, +w) at every depth.
+     // Scale the complete shape about it, including model-local offsets, before
+@@ -1448,7 +1456,6 @@
+     vertextrans->Position[1] = (vertex[0]*ClipMatrix[1] + vertex[1]*ClipMatrix[5] + vertex[2]*ClipMatrix[9] + vertex[3]*ClipMatrix[13]) >> 12;
+     vertextrans->Position[2] = (vertex[0]*ClipMatrix[2] + vertex[1]*ClipMatrix[6] + vertex[2]*ClipMatrix[10] + vertex[3]*ClipMatrix[14]) >> 12;
+     vertextrans->Position[3] = (vertex[0]*ClipMatrix[3] + vertex[1]*ClipMatrix[7] + vertex[2]*ClipMatrix[11] + vertex[3]*ClipMatrix[15]) >> 12;
+-    ProjectStageVertex(vertextrans->Position);
+     // Preserve the native horizontal pixel scale while expanding the clip
+     // volume and full-width viewport. Scaling clip X by 256/output_width is
+     // equivalent to a wider horizontal projection; the vertical projection,
+@@ -1458,12 +1465,15 @@
+     // The Special Stage's decorative sky used the full native screen.
+     // Keep its horizontal clip coordinates for the wider viewport so the
+     // mesh itself covers the margins. The track and models keep their FOV.
+-    const bool fit_special_sky = RenderWidth > 256 && CurPolygonAttr == 0x001f8080u &&
+-        TexParam == 0x4db03400u && TexPalette == 0x81u && nds_gpu2d_sonic_special_track();
++    const bool fit_special_sky = (RenderWidth > 256 || StageViewCentered) &&
++        CurPolygonAttr == 0x001f8080u && TexParam == 0x4db03400u &&
++        TexPalette == 0x81u && nds_gpu2d_sonic_special_track();
+     // The ascending camera draws the white glow on a viewport-sized mesh.
+     // Fit that mesh to the wider view and preserve the model's projection.
+     const bool fit_ascent_glow = RenderWidth > 256 && CurPolygonAttr == 0x001f00c0u &&
+         TexParam == 0x1ad00800u && TexPalette == 0u && nds_gpu2d_sonic_boss_transition();
++    if (!StageViewCentered || !fit_special_sky)
++        ProjectStageVertex(vertextrans->Position);
+     vertextrans->Position[0] = ExpandClipX(vertextrans->Position[0], RenderWidth,
+         GuestWideProjection || fit_special_sky || fit_ascent_glow,
+         Viewport[0] == 0 && Viewport[4] == 256);
+@@ -2664,8 +2674,9 @@
+     GuestWideProjection = enable;
+ }
+ 
+-void GPU3D::SetStageViewScale(u16 horizontal, u16 vertical) noexcept
+-{
++void GPU3D::SetStageViewScale(u16 horizontal, u16 vertical, bool centered) noexcept
++{
++    StageViewCentered = centered;
+     constexpr u32 unity = 0x10000;
+     StageViewInverseX = horizontal > 256 ? (256 * unity + horizontal / 2) / horizontal : unity;
+     StageViewInverseY = vertical > 256 ? (256 * unity + vertical / 2) / vertical : unity;

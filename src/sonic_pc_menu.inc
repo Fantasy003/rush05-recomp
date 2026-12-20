@@ -265,9 +265,15 @@ std::vector<RecompRuntimeUiItem> sonic_build_menu_items() {
            sonic_text("Keeps the character centered in Continuous Camera.",
                       "Centra al personaje con Camara continua."), kSonicOffOnChoices);
     choice("sonic.camera_fov", Gameplay, sonic_text("Camera FOV", "Campo de vision"),
-           sonic_text("Adjusts the view in Continuous Camera.",
-                      "Ajusta la vista en Camara continua."),
+           sonic_text("Adjusts the stage view with Continuous Camera enabled.",
+                      "Ajusta la vista de los niveles con Camara continua."),
            kSonicCameraFovChoices);
+    choice("sonic.homing_reticle", Gameplay, sonic_text("Homing Reticle", "Mira de ataque"),
+           sonic_text("Marks Sonic's homing target in normal acts.",
+                      "Marca el objetivo de Sonic en actos normales."), kSonicOffOnChoices);
+    choice("sonic.generations_boost", Gameplay, sonic_text("Generations Boost", "Turbo Generations"),
+           sonic_text("Aura-colored sparks. Replaces Sonic's boost trail.", "Chispas del aura. Reemplaza la estela de Sonic."),
+           kSonicOffOnChoices);
     choice("sonic.performance_governor", Gameplay,
            sonic_text("Performance Governor","Ajuste automatico de rendimiento"),
            sonic_text("Applies next launch.","Se aplica al reabrir."), kSonicOffOnChoices);
@@ -327,6 +333,8 @@ int* sonic_menu_preference(const char* key) {
     if (std::strcmp(key,"sonic.physics")==0) return &g_sonic_pc.physics;
     if (std::strcmp(key,"sonic.continuous_camera")==0) return &g_sonic_pc.continuous_camera;
     if (std::strcmp(key,"sonic.centralize_camera")==0) return &g_sonic_pc.centralize_camera;
+    if (std::strcmp(key,"sonic.generations_boost")==0) return &g_sonic_pc.generations_boost;
+    if (std::strcmp(key,"sonic.homing_reticle")==0) return &g_sonic_pc.homing_reticle;
     if (std::strcmp(key,"sonic.camera_fov")==0) return &g_sonic_pc.camera_fov;
     if (std::strcmp(key,"sonic.battle_role")==0) return &g_sonic_pc.battle_role;
     return nullptr;
@@ -385,6 +393,8 @@ int runtime_menu_set_value(void* context,const RecompRuntimeUiItem* item,int val
         preference == &g_sonic_pc.continuous_camera ||
         preference == &g_sonic_pc.centralize_camera ||
         preference == &g_sonic_pc.camera_fov ||
+        preference == &g_sonic_pc.homing_reticle ||
+        preference == &g_sonic_pc.generations_boost ||
         preference == &g_sonic_pc.dual_monitors_inverted) return 1;
     if (preference == &g_sonic_pc.hd_textures || preference == &g_sonic_pc.dual_monitors ||
         preference == &g_sonic_pc.game_language || preference == &g_sonic_pc.renderer_backend ||

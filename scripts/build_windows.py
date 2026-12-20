@@ -101,6 +101,13 @@ def apply_patches(nds, ui):
         (nds, "sonic-mania-dropdash.patch"),
         (nds, "sonic-mania-ordinary-roll.patch"),
         (nds, "sonic-mania-drop-visual.patch"),
+        (nds, "sonic-altitude-ready-and-reticle.patch"),
+        (nds, "sonic-stage-effects.patch"),
+        (nds, "sonic-flight-and-blaze-effects.patch"),
+        (nds, "sonic-dead-line-and-flight.patch"),
+        (nds, "sonic-widescreen-shared-raster.patch"),
+        (nds, "sonic-flight-wall-and-boost-wake.patch"),
+        (nds, "sonic-stage-fov.patch"),
         (ui, "recomp-ui.patch"),
     )
     for checkout, name in patches:
@@ -279,6 +286,8 @@ def patch_recompiled_camera_origin_hooks(title_banks):
     sites = {
         "0206A5EC": ("ldr r1,[r15,#0x3f4]", "nds_sonic_prepare_segment_sprite", (10, 9), None),
         "020329E8": ("ldr r0,[r10,#0x2c]", "nds_sonic_altitude_wall_sprite_x", (5, 10), 5),
+        "0230C314": ("sub r1,r2,#0x2000", "nds_sonic_altitude_enemy_activation_x", (3, 0), 3),
+        "02326770": ("ands r0,r0,#0x20000", "nds_sonic_boost_ribbon_flags", (1, 0), 0),
         "02334DCC": ("cmps r0,#0x0", "nds_sonic_piston_scan_flags", (0, 6), 0),
         "02339DD4": ("stm r13!,{r4,r14}", "nds_sonic_begin_native_camera", (), None),
         "02339E5C": ("bl 0x023425d0", "nds_sonic_center_camera", (), None),
@@ -293,6 +302,7 @@ def patch_recompiled_camera_origin_hooks(title_banks):
         "0234C168": ("ands r0,r0,#0x80", "nds_sonic_mania_roll_down", (4, 0), 0),
         "0234BDB8": ("cmps r2,#0x80", "nds_sonic_mania_roll_selector", (4, 2), 2),
         "02347158": ("cmps r1,#0x1e0", "nds_sonic_mania_grip_gate", (0, 1), 1),
+        "0234ECC0": ("add r13,r13,#0x4", "nds_sonic_attach_glider", (0,), None),
         "02350230": ("ldr r1,[r1,#0x10]", "nds_sonic_portal_anchor", (1, 5), 1),
         "02350330": ("ldr r2,[r0,#0x14]", "nds_sonic_portal_anchor", (0, 5), 0),
         "023503A0": ("ldr r2,[r0,#0x14]", "nds_sonic_portal_anchor", (0, 5), 0),
@@ -326,6 +336,32 @@ def patch_recompiled_camera_origin_hooks(title_banks):
             if found and declaration not in updated:
                 updated = updated.replace('#include "runtime_arm.h"\n',
                     f'#include "runtime_arm.h"\n{declaration}\n', 1)
+        # The native glider constructor may temporarily replace one steering
+        # call. Keep the original return address and guest dispatch timing.
+        glider_marker = "/* 0234ECBC  0234ecbc A bl 0x0234eaec */"
+        if glider_marker in source:
+            entry = (
+                "    g_cpu.R[14] = 0x0234ECC0u;\n"
+                "    g_cpu.R[15] = 0x0234EAECu;\n"
+            )
+            branch = (
+                "    if (nds_sonic_restore_glider_args(g_cpu.R)) {\n"
+                "        g_cpu.R[14] = 0x0234ECC0u;\n"
+                "        g_cpu.R[15] = 0x0230CA50u;\n"
+                "        runtime_call_push_return(0x0234ECC0u);\n"
+                "        runtime_tick(arm9_refill_cycles(0x0230CA50u));\n"
+                "        return;\n"
+                "    }\n"
+            )
+            updated = updated.replace(branch + entry, entry)
+            if updated.count(entry) != source.count(glider_marker):
+                raise ValueError(f"Unexpected glider branch at 0234ECBC in {body.name}")
+            updated = updated.replace(entry, branch + entry)
+            declaration = "extern int nds_sonic_restore_glider_args(uint32_t*);"
+            if declaration not in updated:
+                updated = updated.replace('#include "runtime_arm.h"\n',
+                    f'#include "runtime_arm.h"\n{declaration}\n', 1)
+            count += source.count(glider_marker)
         if updated != source:
             body.write_text(updated, encoding="utf-8", newline="\n")
     return count

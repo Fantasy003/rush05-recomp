@@ -1,0 +1,133 @@
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -1619,7 +1619,8 @@
+     };
+     const NdsGpu2dWindowState window_state{u.dispcnt, u.win};
+     const auto ready_ribbon = [](uint16_t pixel) {
+-        return pixel == 0xfde2u || pixel == 0xfd40u || pixel == 0xff06u;
++        return pixel == 0xfde2u || pixel == 0xfd40u || pixel == 0xff06u ||
++               pixel == 0xe078u || pixel == 0xfa1du || pixel == 0xbc11u;
+     };
+     const bool extend_plates = wide &&
+         (panorama == NdsSonicPanorama::Results ||
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -1927,6 +1927,11 @@
+     };
+     SDL_SetRenderClipRect(renderer, &screen);
+     if (view.boost_sparks) {
++        // Modulate only the boost copies of the white spark cels.
++        if (view.blaze_boost)
++            SDL_SetTextureColorMod(artwork, 255, 194, 137);
++        else
++            SDL_SetTextureColorMod(artwork, 204, 252, 255);
+         constexpr float size = SonicStageArtwork::spark_size;
+         for (const auto& spark : *view.boost_sparks) {
+             if (!spark.opacity || spark.position.x < 0 || spark.position.x >= 1 ||
+@@ -1935,6 +1940,7 @@
+             draw(spark.position, spark.size, {SonicStageArtwork::spark_column, spark.frame * size, size, size});
+         }
+         SDL_SetTextureAlphaMod(artwork, 255);
++        SDL_SetTextureColorMod(artwork, 255, 255, 255);
+     }
+     if (view.homing_reticle.x >= 0)
+         draw(view.homing_reticle, 24, {0, 0, SonicStageArtwork::reticle_size, SonicStageArtwork::reticle_size});
+@@ -3323,6 +3329,14 @@
+ }
+ 
+ } // namespace
++
++extern "C" int nds_sonic_restore_glider_args(uint32_t* regs) {
++    return SonicGliderRecovery::args(regs);
++}
++
++extern "C" void nds_sonic_attach_glider(uint32_t model) {
++    SonicGliderRecovery::finish(model);
++}
+ 
+ extern "C" void nds_sonic_center_camera() {
+     SonicContinuousCamera::center_view();
+@@ -4615,6 +4629,7 @@
+                     if (result.success && state_command.action == NdsSavestateSlotAction::Load)
+                         continuous_camera.clear_special_stage_return();
+                     boost_trail.clear();
++                    SonicGliderRecovery::reset();
+                     savestate_notice = result.message;
+                     savestate_notice_until = SDL_GetPerformanceCounter() +
+                         frequency * 4u;
+@@ -5386,6 +5401,7 @@
+             !(bus_debug_read8(9, 0x022c4ef0u) & 1u);
+         SDL_FPoint homing_reticle = kSonicHiddenEffect;
+         SonicBoostTrail::Frame boost_sparks{};
++        bool blaze_boost = false;
+         if (stage_effects) {
+             const SonicEffectCamera effect_camera{
+                 continuous_camera.active() ? nds_gpu3d_output_width() : kScreenWidth, title_wide_width
+@@ -5393,9 +5409,12 @@
+             const uint32_t player = sonic_arm9_word(0x0236ac60u);
+             if (g_sonic_pc.homing_reticle)
+                 homing_reticle = sonic_homing_reticle(effect_camera, player);
+-            if (g_sonic_pc.generations_boost)
++            if (g_sonic_pc.generations_boost) {
+                 boost_sparks = boost_trail.sample(effect_camera, player,
+                     scheduler_system_timestamp() / kSystemCyclesPerFrame);
++                blaze_boost = sonic_stage_work_address(player, 0x325) &&
++                    bus_debug_read8(9, player + 0x324u) == 1u;
++            }
+         }
+         if (!stage_effects || !g_sonic_pc.generations_boost) boost_trail.clear();
+         const uint64_t phase0 = SDL_GetPerformanceCounter();
+@@ -5501,6 +5520,7 @@
+             !(bus_debug_read8(9, 0x022c4ef0u) & 1u)) {
+             view.effects_lcd = published_lcd;
+             view.homing_reticle = homing_reticle;
++            view.blaze_boost = blaze_boost;
+             if (std::any_of(boost_sparks.begin(), boost_sparks.end(),
+                             [](const auto& spark) { return spark.opacity != 0; }))
+                 view.boost_sparks = &boost_sparks;
+@@ -6366,6 +6386,8 @@
+ }
+ 
+ #if !defined(NDS_HAVE_SDL3) && !defined(NDS_HAVE_SDL2)
++extern "C" int nds_sonic_restore_glider_args(uint32_t*) { return 0; }
++extern "C" void nds_sonic_attach_glider(uint32_t) {}
+ extern "C" void nds_sonic_center_camera() {}
+ extern "C" void nds_sonic_begin_native_camera() {}
+ extern "C" void nds_sonic_latch_render_origin() {}
+--- a/runner/src/frontend.h
++++ b/runner/src/frontend.h
+@@ -526,6 +526,8 @@
+                                     NdsFrontendFrameDigest* out);
+ 
+ // Host-side PC preference and presentation diagnostics (read-only).
++extern "C" int nds_sonic_restore_glider_args(uint32_t* regs);
++extern "C" void nds_sonic_attach_glider(uint32_t model);
+ extern "C" void nds_sonic_center_camera();
+ extern "C" void nds_sonic_begin_native_camera();
+ extern "C" void nds_sonic_latch_render_origin();
+--- a/runner/src/tier3.cpp
++++ b/runner/src/tier3.cpp
+@@ -489,6 +489,7 @@
+                                        0x023448bcu})
+                 pages[(addr >> 12) & 1023u] = true;
+             pages[(0x0234a6c8u >> 12) & 1023u] = true;
++            pages[(0x0234ecbcu >> 12) & 1023u] = true;
+             return pages;
+         }();
+         const bool sonic_arm = !thumb && g_nds_active == NDS_ARM9 &&
+@@ -501,6 +502,15 @@
+             uint32_t opcode = g_bus.read32(fetch_addr);
+             if (sonic_arm) {
+                 switch (fetch_addr) {
++                case 0x0234ecbcu:
++                    if (opcode == 0xebffff8au && nds_sonic_restore_glider_args(ic.R)) {
++                        constexpr uint32_t displacement = (0x0230ca50u - 0x0234ecc4u) >> 2;
++                        opcode = 0xeb000000u | (displacement & 0x00ffffffu);
++                    }
++                    break;
++                case 0x0234ecc0u:
++                    if (opcode == 0xe28dd004u) nds_sonic_attach_glider(ic.R[0]);
++                    break;
+                 case 0x02350230u:
+                     if (opcode == 0xe5911010u)
+                         ic.R[1] = nds_sonic_portal_anchor(ic.R[1], ic.R[5]);

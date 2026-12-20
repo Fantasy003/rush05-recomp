@@ -32,7 +32,8 @@ uint32_t sonic_arm9_word(uint32_t address) {
         (uint32_t{bytes[2]} << 16) | (uint32_t{bytes[3]} << 24);
 }
 
-SonicScene sonic_current_scene(uint32_t* scene_work = nullptr) {
+SonicScene sonic_current_scene(uint32_t* scene_work = nullptr, bool* stage_paused = nullptr) {
+    if (stage_paused) *stage_paused = false;
     // The supported USA revision uses a 256-entry ARM9 task pool.
     // Match both callbacks for tasks in shared overlays. Character select
     // keeps one destructor while swapping its update during menu transitions.
@@ -105,6 +106,8 @@ SonicScene sonic_current_scene(uint32_t* scene_work = nullptr) {
         const bool intro_controller = update == 0x0205ec5cu;
         const bool victory_cutscene = boss_timer_stopped && update == 0x020486b9u;
         const uint32_t destroy = read_task_word(task + 0x0c);
+        if (stage_paused && active && update == 0x020556a4u && destroy == 0x02055878u)
+            *stage_paused = true;
         const auto* match = std::find_if(std::begin(scene_tasks), std::end(scene_tasks),
             [update](const auto& entry) {
                 return entry.first_update <= update && update <= entry.last_update;
@@ -293,23 +296,14 @@ class SonicContinuousCamera {
     }
 
     static void update_render_scales(int percent, uint16_t output_width) {
-        const int zoom = std::min(percent, 51200 / output_width);
+        // The guest bounds tile uploads to 64 columns independently of
+        // the camera. The compositor supplies authored tiles only outside
+        // the uploaded region, so the view can exceed that row width.
         for (size_t horizontal = 0; horizontal < native_scales_.size(); horizontal += 2) {
-            const auto native_x = native_scales_[horizontal];
-            const auto native_y = native_scales_[horizontal + 1];
-            const auto x = (int64_t{native_x} * zoom * output_width + 12800) / 25600;
-            if (output_width > 256 && x > 512) {
-                // Use the same zoom cap on both axes when a native camera
-                // script already widened the view before the PC expansion.
-                const int64_t divisor = int64_t{native_x} * output_width;
-                applied_scales_[horizontal] = 512;
-                applied_scales_[horizontal + 1] = static_cast<uint16_t>(
-                    (int64_t{native_y} * 512 * 256 + divisor / 2) / divisor);
-            } else {
-                applied_scales_[horizontal] = static_cast<uint16_t>(x);
-                applied_scales_[horizontal + 1] = static_cast<uint16_t>(
-                    (int64_t{native_y} * zoom + 50) / 100);
-            }
+            applied_scales_[horizontal] =
+                sonic_camera_axis_scale(native_scales_[horizontal], percent, output_width);
+            applied_scales_[horizontal + 1] =
+                sonic_camera_axis_scale(native_scales_[horizontal + 1], percent);
         }
         nds_gpu3d_set_guest_wide_projection(output_width > 256);
         nds_gpu3d_set_stage_view_scale(applied_scales_[0], applied_scales_[1]);
@@ -476,10 +470,30 @@ public:
         const uint32_t object = sonic_arm9_word(task + 0x10u);
         if (object < 0x02000000u || object > 0x023ffe00u ||
             (animator != object + 0x94u && animator != object + 0xdcu) ||
-            sonic_arm9_word(object + 0x68u) != 0x02322f68u) return x;
+            sonic_arm9_word(object + 0x68u) != 0x02322f68u ||
+            sonic_arm9_word(object + 0x8cu) != 0x0236a6f0u) return x;
+        // The laser tiles share the wall callback but use a different asset group.
         // The upright scenery slides out to the left during the glider
         // section. Steering left can otherwise pull it into the playfield.
-        return std::min<int32_t>(static_cast<int32_t>(x), 0);
+        const int extra = (kSonicAspectWidths[g_sonic_active_aspect_mode] - 256) / 2;
+        return static_cast<uint32_t>(std::min(static_cast<int32_t>(x), -extra * 4096));
+    }
+
+    static uint32_t altitude_enemy_activation_x(uint32_t original, uint32_t object) {
+        if (render_width_ <= 256 || bus_debug_read8(9, 0x022c457cu) != 5u ||
+            stage_event_type(sonic_arm9_word(object + 0x1e0u)) != 0xb8u)
+            return original;
+        const uint32_t player = sonic_arm9_word(0x0236ac60u);
+        if (player < 0x02000000u || player > 0x023fff80u ||
+            sonic_arm9_word(player + 0x68u) != 0x0234ec78u) return original;
+
+        // The aircraft approaches while hidden and becomes visible 32 world
+        // pixels before the supplied boundary. Use the middle of the wide
+        // viewport as that reveal point and leave its native motion intact.
+        const auto center = static_cast<int32_t>(sonic_arm9_word(camera + 4u)) +
+            static_cast<int16_t>(halfword(camera + 0x18u)) * 256 +
+            halfword(camera + 0x1eu) * 128;
+        return static_cast<uint32_t>(center - 32 * 256);
     }
 
     static int32_t launcher_camera_x(int32_t camera_center, int32_t player_x, int32_t player_y) {
@@ -518,23 +532,18 @@ public:
         return flight_left + static_cast<int32_t>(int64_t{x - left} * flight_span / (right - left));
     }
 
-    static void adjust_altitude_flight_objects(uint32_t player) {
+    static void adjust_altitude_flight_rings(uint32_t player) {
         if (render_width_ <= 256 || bus_debug_read8(9, 0x022c457cu) != 5u ||
-            sonic_arm9_word(player + 0x68u) != 0x0234ec78u) return;
+            sonic_arm9_word(player + 0x68u) != 0x0234ec78u ||
+            sonic_arm9_word(player + 0x10u) < 13664u * 256u) return;
         constexpr uint32_t pool = 0x022b49a8u;
         for (uint32_t task = pool; task < pool + 256u * 0x1cu; task += 0x1cu) {
             const uint32_t object = sonic_arm9_word(task + 0x10u);
             if (object < 0x02000000u || object > 0x023ff600u || (object & 3u)) continue;
-            if (valid_task(task, 0x0206c3d0u, 0x022fb9c8u) &&
-                sonic_arm9_word(task + 0x18u) >> 16 == 2u) {
-                const unsigned type = stage_event_type(sonic_arm9_word(object + 0x1e0u));
-                if (type != 0x13u && type != 0xb5u && type != 0xb8u && type != 0xb9u) continue;
-                const auto x = static_cast<int32_t>(sonic_arm9_word(object + 0x10u));
-                const auto moved = altitude_flight_x(x);
-                if (moved == x) continue;
-                write(object + 0x10u, moved);
-                write(object + 0x1cu, sonic_arm9_word(object + 0x1cu) + (moved - x));
-            } else if (valid_task(task, 0x0235bd10u, 0x0235c168u)) {
+            // Moving obstacles start out hidden and must cross the guest's
+            // activation boundary under their own velocity. Repositioning
+            // them while dormant could keep them hidden for the whole flight.
+            if (valid_task(task, 0x0235bd10u, 0x0235c168u)) {
                 // The ring task uses the same coordinates for its collectible
                 // and its draw. Entries with no map record are dropped rings.
                 for (uint32_t ring = object + 0x1a0u; ring < object + 0x9d4u; ring += 0x1cu) {
@@ -637,7 +646,7 @@ public:
         if (!independent_stage_view()) return;
         const uint32_t player = sonic_arm9_word(0x0236ac60u);
         if (player < 0x02000000u || player > 0x023fffe8u || (player & 3u)) return;
-        adjust_altitude_flight_objects(player);
+        adjust_altitude_flight_rings(player);
         if (!center_enabled_ && !launcher_view) return;
 
         for (unsigned axis = 0; axis < 2; ++axis) {
@@ -803,7 +812,10 @@ public:
         const uint32_t stage = sonic_arm9_word(0x022c4578u);
         // The stage timer flag clears before results while the camera is still live.
         const bool stage_playing = (stage & 3u) != 0u || sonic_current_scene() == SonicScene::Gameplay;
-        const bool normal_act = (stage & 0x70u) == 0u && stage_playing &&
+        const bool altitude_ready = render_width > 256 && !(stage & 1u) &&
+            bus_debug_read8(9, 0x022c457cu) == 5u &&
+            sonic_current_scene() == SonicScene::StageReady;
+        const bool normal_act = (stage & 0x70u) == 0u && stage_playing && !altitude_ready &&
             bus_debug_read8(9, 0x022c457cu) < 7 &&
             bus_debug_read8(9, 0x022c457du) < 2;
         if (!normal_act) {
@@ -852,6 +864,294 @@ public:
     }
 };
 
+// The delta wing is a separate stage task from the flight rail. Older
+// states can retain the rail and player action after the model task is gone.
+class SonicGliderRecovery {
+    static inline uint32_t pending_player_ = 0;
+    static inline uint32_t pending_event_ = 0;
+    static inline uint32_t last_player_ = 0;
+    static inline uint64_t next_check_ = 0;
+
+    static bool work_address(uint32_t p) {
+        return p >= 0x02000000u && p <= 0x023ffa84u && !(p & 3u);
+    }
+
+    static void attach(uint32_t model, uint32_t player) {
+        // Preserve the original event coordinates in the constructor's
+        // respawn record. Move only the model work to its current rider.
+        const uint32_t x = sonic_arm9_word(player + 0x10u);
+        const uint32_t y = sonic_arm9_word(player + 0x14u) + 0xc00u;
+        bus_device_write32(9, model + 0x10u, x);
+        bus_device_write32(9, model + 0x14u, y);
+        bus_device_write32(9, model + 0x1cu, x);
+        bus_device_write32(9, model + 0x20u, y);
+        bus_device_write32(9, model + 0x204u, player);
+        bus_device_write32(9, model + 0x54u, sonic_arm9_word(model + 0x54u) | 2u);
+        bus_device_write16(9, model + 0x5cu,
+                           static_cast<uint16_t>(sonic_arm9_word(model + 0x5cu) & ~0x200u));
+    }
+
+public:
+    static void reset() {
+        pending_player_ = pending_event_ = last_player_ = 0;
+        next_check_ = 0;
+    }
+
+    static int args(uint32_t* regs) {
+        const uint32_t player = regs[0];
+        if (!work_address(player) || player != sonic_arm9_word(0x0236ac60u) ||
+            (sonic_arm9_word(0x022c457cu) & 0xffffu) != 5u ||
+            sonic_arm9_word(player + 0x68u) != 0x0234ec78u ||
+            sonic_arm9_word(0x0230ca50u) != 0xe92d4ff0u)
+            return 0;
+        const uint64_t tick = scheduler_system_timestamp();
+        if (last_player_ == player && tick < next_check_) return 0;
+        last_player_ = player;
+        next_check_ = tick + 16u * kSystemCyclesPerFrame;
+
+        const uint32_t rail = sonic_arm9_word(player + 0x3e8u);
+        if (!work_address(rail)) return 0;
+        const uint32_t rail_event = sonic_arm9_word(rail + 0x1e0u);
+        if (rail_event < 0x0200005cu || rail_event > 0x023ffffcu ||
+            (sonic_arm9_word(rail_event) >> 16) != 0xb6u) return 0;
+        // In USA Altitude Limit Act 1 the rail's authored delta-wing
+        // pickup is the B5 record 92 bytes before the B6 rail record.
+        const uint32_t event = rail_event - 0x5cu;
+        if ((sonic_arm9_word(event) >> 16) != 0xb5u) return 0;
+
+        std::array<uint32_t, 256 * 7> tasks{};
+        bus_debug_copy(9, 0x022b49a8u, reinterpret_cast<uint8_t*>(tasks.data()), sizeof(tasks));
+        for (size_t i = 0; i < tasks.size(); i += 7) {
+            const uint32_t work = tasks[i + 4];
+            if (tasks[i + 2] != 0x0206c3d0u || tasks[i + 3] != 0x022fb9c8u ||
+                (tasks[i + 5] & 1u) || tasks[i + 6] != 0x20800u || !work_address(work) ||
+                sonic_arm9_word(work + 0x1e0u) != event ||
+                sonic_arm9_word(work + 0x68u) != 0x0230c89cu ||
+                (sonic_arm9_word(work + 0x54u) & 4u))
+                continue;
+            if (!sonic_arm9_word(work + 0x204u)) attach(work, player);
+            return 0;
+        }
+        pending_player_ = player;
+        pending_event_ = event;
+        regs[0] = event;
+        regs[1] = 11448u * 256u;
+        regs[2] = 560u * 256u;
+        return 1;
+    }
+
+    static void finish(uint32_t model) {
+        if (pending_player_ && work_address(model) &&
+            sonic_arm9_word(model + 0x1e0u) == pending_event_ &&
+            sonic_arm9_word(model + 0x68u) == 0x0230c89cu)
+            attach(model, pending_player_);
+        pending_player_ = pending_event_ = 0;
+    }
+};
+
+constexpr SDL_FPoint kSonicHiddenEffect{-1, -1};
+
+static bool sonic_stage_work_address(uint32_t address, uint32_t size) {
+    return address >= 0x02000000u && address <= 0x02400000u - size && !(address & 3u);
+}
+
+static int32_t sonic_stage_position(uint32_t address, unsigned offset) {
+    return static_cast<int32_t>(sonic_arm9_word(address + offset));
+}
+
+struct SonicEffectCamera {
+    int raster_width, visible_width;
+    static constexpr uint32_t camera = 0x0236aad8u;
+    int scale_x = sonic_arm9_word(camera + 0x1cu) >> 16;
+    int scale_y = sonic_arm9_word(camera + 0x20u) & 0xffff;
+    uint32_t scroll = sonic_arm9_word(camera + 0x18u);
+    int32_t origin_x = sonic_stage_position(camera, 4);
+    int32_t origin_y = sonic_stage_position(camera, 8);
+
+    SDL_FPoint project(int64_t x, int64_t y) const {
+        if (!scale_x || !scale_y) return kSonicHiddenEffect;
+        const float sx = float(x - origin_x - static_cast<int16_t>(scroll) * 256) *
+            raster_width / (256.0f * scale_x) - (raster_width - visible_width) / 2.0f;
+        const float sy = float(y - origin_y - static_cast<int16_t>(scroll >> 16) * 256) / scale_y;
+        return {sx / visible_width, sy / 192.0f};
+    }
+};
+
+// Match the airborne R-button path and its lock-on branch in the USA
+// player overlay. The target is the one selected by the guest collision pass.
+static SDL_FPoint sonic_homing_reticle(const SonicEffectCamera& view, uint32_t player) {
+    constexpr SDL_FPoint hidden = kSonicHiddenEffect;
+    if (!sonic_stage_work_address(player, 0x424) || sonic_arm9_word(player + 0x68u) != 0x0234a288u ||
+        sonic_arm9_word(player + 0x344u) != 0x02348ca8u ||
+        (sonic_arm9_word(player + 0x58u) & 1u) || (sonic_arm9_word(player + 0x32cu) & 2u))
+        return hidden;
+    const unsigned animation = sonic_arm9_word(player + 0x328u) & 0xffffu;
+    if (animation >= 0x18 && animation != 0x30) return hidden;
+    const uint32_t target = sonic_arm9_word(player + 0x3dcu);
+    if (!sonic_stage_work_address(target, 0x150) || (sonic_arm9_word(target + 0x54u) & 4u))
+        return hidden;
+    int64_t x = sonic_stage_position(target, 0x10);
+    int64_t y = sonic_stage_position(target, 0x14);
+    const int64_t dx = (x - sonic_stage_position(player, 0x10)) >> 8;
+    const int64_t dy = (y - sonic_stage_position(player, 0x14)) >> 8;
+    if (dx * dx + dy * dy >= 0x8000)
+        return hidden;
+    constexpr double angle_units_per_radian = 65536.0 / 6.283185307179586;
+    const auto angle = static_cast<uint16_t>(
+        std::lround(std::atan2(double(dy), double(dx)) * angle_units_per_radian) +
+        (bus_debug_read8(9, player + 5u) << 8));
+    if (angle >= 0x8000u) return hidden;
+
+    // ObjRect's first hurtbox is stored in world pixels relative to the
+    // object's origin. Keep the original origin for attack eligibility.
+    if (sonic_arm9_word(target + 0x14cu) == target) {
+        const uint32_t start = sonic_arm9_word(target + 0x140u);
+        const uint32_t end = sonic_arm9_word(target + 0x144u);
+        const int left = static_cast<int16_t>(start), top = static_cast<int16_t>(start >> 16);
+        const int right = static_cast<int16_t>(end), bottom = static_cast<int16_t>(end >> 16);
+        if (right > left && bottom > top && right - left <= 256 && bottom - top <= 256) {
+            x += (left + right) * 128;
+            y += (top + bottom) * 128;
+        }
+    }
+    const auto point = view.project(x, y);
+    return point.x >= 0 && point.x < 1 && point.y >= 0 && point.y < 1 ? point : hidden;
+}
+
+struct SonicBoostSpark {
+    SDL_FPoint position = kSonicHiddenEffect;
+    float size = 0;
+    uint8_t frame = 0, opacity = 0;
+};
+
+class SonicBoostTrail {
+    static constexpr uint64_t lifetime = 15;
+    static constexpr int aura_rear = 32 * 256;
+    static constexpr std::array<int, 9> wake_offsets{-16, 4, 17, -6, 11, -13, 1, 15, -9};
+    static inline uint32_t ribbon_ = 0;
+    struct Spark {
+        int64_t x = 0, y = 0;
+        uint64_t born = 0;
+        uint8_t frame = 0;
+    };
+    std::array<Spark, 16> trail_{};
+    uint64_t last_tick_ = 0;
+    uint32_t player_ = 0;
+    size_t next_ = 0;
+    int32_t last_x_ = 0, last_y_ = 0;
+
+public:
+    using Frame = std::array<SonicBoostSpark, 16>;
+
+    static void note_native_ribbon() {
+        const uint32_t task = sonic_arm9_word(0x022b4574u);
+        ribbon_ = sonic_stage_work_address(task, 0x14) ? sonic_arm9_word(task + 0x10u) : 0u;
+    }
+
+    void clear() {
+        player_ = 0;
+        trail_ = {};
+        next_ = 0;
+        ribbon_ = 0;
+    }
+
+private:
+    static bool sample_native_ribbon(const SonicEffectCamera& camera, uint32_t player,
+                                     uint64_t tick, Frame& output) {
+        if (camera.scale_x <= 0 || camera.scale_y <= 0 ||
+            !sonic_stage_work_address(ribbon_, 0x2a4) ||
+            sonic_arm9_word(ribbon_ + 0x70u) != 0x02326744u ||
+            sonic_arm9_word(ribbon_ + 0x134u) != player) return false;
+
+        // The guest keeps eleven cross-sections, newest first. Sample at
+        // fixed distances along their midpoints so the wake follows slopes.
+        const uint32_t count = sonic_arm9_word(ribbon_ + 0x2a0u);
+        if (count < 1 || count > 10) return false;
+        uint32_t node = sonic_arm9_word(ribbon_ + 0x29cu);
+        SDL_FPoint previous{};
+        float distance = 0.0f;
+        float next = aura_rear;
+        size_t spark = 0;
+        for (uint32_t i = 0; i <= count && spark < output.size(); ++i) {
+            const uint32_t offset = node - ribbon_;
+            if (offset < 0x13cu || offset > 0x27cu || (offset - 0x13cu) % 32u)
+                return false;
+            const SDL_FPoint middle{
+                sonic_stage_position(node, 0) * 0.5f + sonic_stage_position(node, 12) * 0.5f,
+                sonic_stage_position(node, 4) * 0.5f + sonic_stage_position(node, 16) * 0.5f,
+            };
+            const float dx = middle.x - previous.x, dy = middle.y - previous.y;
+            const float length = i ? std::hypot(dx, dy) : 0.0f;
+            while (length > 0.0f && next <= distance + length && spark < output.size()) {
+                const float fraction = (next - distance) / length;
+                // Spread the sparks across the wake using the local ribbon normal.
+                const float sideways = wake_offsets[spark % wake_offsets.size()] * 256.0f / length;
+                const float x = previous.x + dx * fraction - dy * sideways;
+                const float y = previous.y + dy * fraction + dx * sideways;
+                const float max_size = std::clamp(13.0f * 256.0f / camera.scale_y, 9.0f, 13.0f);
+                const float size = max_size - std::min(5.0f, spark * 0.45f);
+                output[spark] = {camera.project(static_cast<int64_t>(x), static_cast<int64_t>(y)),
+                                 size, static_cast<uint8_t>((spark + tick / 3) & 1u),
+                                 static_cast<uint8_t>(255u - 9u * spark)};
+                ++spark;
+                next += 10.0f * 256.0f;
+            }
+            distance += length;
+            previous = middle;
+            node = sonic_arm9_word(node + 0x1cu);
+        }
+        return spark != 0;
+    }
+
+public:
+    Frame sample(const SonicEffectCamera& camera, uint32_t player, uint64_t tick) {
+        Frame output{};
+        // Native player moveFlag carries this bit only during the boost.
+        if (!sonic_stage_work_address(player, 0x5e) ||
+            !(sonic_arm9_word(player + 0x58u) & 0x02000000u)) {
+            clear();
+            return output;
+        }
+        Frame native{};
+        if (sample_native_ribbon(camera, player, tick, native)) return native;
+
+        const int32_t x = sonic_stage_position(player, 0x10);
+        const int32_t y = sonic_stage_position(player, 0x14);
+        if (player_ != player || std::abs(int64_t{x} - last_x_) > 96 * 256 ||
+            std::abs(int64_t{y} - last_y_) > 96 * 256 || tick < last_tick_) {
+            clear();
+            player_ = player;
+            last_tick_ = tick ? tick - 1 : 0;
+        }
+
+        if (tick != last_tick_) {
+            const int direction = sonic_arm9_word(player + 0x5cu) & 1u ? -1 : 1;
+            // A boost can start before the ribbon has any usable length.
+            // Use the same height spread around the player's center.
+            const size_t phase = (tick / 2) % wake_offsets.size();
+            for (size_t i = 0; i < 2; ++i) {
+                trail_[next_] = {int64_t{x} - direction * (aura_rear + int(i) * 7 * 256),
+                                 int64_t{y} + wake_offsets[(phase + i * 3) % wake_offsets.size()] * 256,
+                                 tick, static_cast<uint8_t>((phase + i) & 1u)};
+                next_ = (next_ + 1) % trail_.size();
+            }
+            last_tick_ = tick;
+            last_x_ = x;
+            last_y_ = y;
+        }
+
+        for (size_t i = 0; i < trail_.size(); ++i) {
+            const auto& spark = trail_[i];
+            const uint64_t age = tick - spark.born;
+            if (spark.born == 0 || age >= lifetime) continue;
+            output[i] = {camera.project(spark.x, spark.y),
+                         12.0f - float(age) * 0.36f, spark.frame,
+                         static_cast<uint8_t>(235u - age * 13u)};
+        }
+        return output;
+    }
+};
+
 struct SonicFrameView {
     int focus;
     bool player;
@@ -868,11 +1168,16 @@ struct SonicFrameView {
     bool title_prompt = false;
     bool opening_art = false;
     bool stage_ready_art = false;
+    bool altitude_ready_art = false;
     bool special_intro_art = false;
     bool special_stage_play = false;
     bool special_stage_tap = false;
     bool native_options = false;
     bool title_backdrop = false;
+    int effects_lcd = -1;
+    SDL_FPoint homing_reticle = kSonicHiddenEffect;
+    const SonicBoostTrail::Frame* boost_sparks = nullptr;
+    bool blaze_boost = false;
 
 
     uint8_t foreground_layers() const {
@@ -936,9 +1241,10 @@ void sonic_predict_lcd(SonicFrameView& view, int published_lcd) {
 }
 
 SonicFrameView sonic_frame_view(bool separate, bool menu_open, int main_lcd,
-                               uint64_t now_ns, SonicScene& scene, uint32_t& scene_work) {
+                               uint64_t now_ns, SonicScene& scene, uint32_t& scene_work,
+                               bool& stage_paused) {
     scene_work = 0;
-    scene = sonic_current_scene(&scene_work);
+    scene = sonic_current_scene(&scene_work, &stage_paused);
     // Both publisher logos are live on opposite LCDs during the native
     // splash task. Give the first one 2.5 seconds before switching LCDs.
     static bool was_splash = false;
@@ -1003,6 +1309,8 @@ SonicFrameView sonic_frame_view(bool separate, bool menu_open, int main_lcd,
             last_boss_intro_lcd = view.focus;
         }
         view.stage_ready_art = scene == SonicScene::BossEntry || scene == SonicScene::StageReady;
+        view.altitude_ready_art = scene == SonicScene::StageReady &&
+            bus_debug_read8(9, 0x022c457cu) == 5u;
         return view;
     }
     if (scene == SonicScene::Options) {

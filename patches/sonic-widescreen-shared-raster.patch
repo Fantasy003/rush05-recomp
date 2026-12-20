@@ -1,0 +1,17 @@
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -1776,10 +1776,11 @@
+         return false;
+     }
+     if (!presentation.gl_top) {
+-        // Keep the SDL compositor and the high-resolution 3D renderer on
+-        // independent presentation surfaces in widescreen.
++        // Share the 4K compositor texture with SDL when both renderers use
++        // OpenGL. Copying it through CPU memory was blocking display deadlines
++        // during the Final Zone boss attack in 16:9.
+         const bool prefer_gl = !presentation.separate && g_sonic_pc.internal_resolution == 7 &&
+-            g_sonic_active_aspect_mode == 0 && std::getenv("NDS_PC_RASTER_CPU_COPY") == nullptr;
++            g_sonic_active_aspect_mode <= 1 && std::getenv("NDS_PC_RASTER_CPU_COPY") == nullptr;
+         presentation.renderers[0] = create_renderer(presentation.windows[0], prefer_gl);
+ #if defined(NDS_HAVE_COMPUTE_RENDERER) && defined(NDS_HAVE_SDL3)
+         if (prefer_gl && presentation.renderers[0] &&

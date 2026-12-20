@@ -32,6 +32,8 @@ struct SonicPcPreferences {
     int continuous_camera = 0;
     int centralize_camera = 1;
     int camera_fov = 0;
+    int homing_reticle = 0;
+    int generations_boost = 0;
     int battle_role = 0;   // 0 offline, 1 host, 2 join
     std::string battle_local_ip;
     std::string battle_peer_ip;
@@ -81,6 +83,11 @@ inline constexpr int sonic_camera_fov_percent(int choice) {
     return 100 + 10 * choice;
 }
 inline constexpr int kSonicCameraFovMaxChoice = 5;
+inline constexpr uint16_t sonic_camera_axis_scale(uint16_t native, int percent,
+                                                  uint16_t raster = 256) {
+    const auto scale = (int64_t{native} * percent * raster + 12800) / 25600;
+    return static_cast<uint16_t>(scale < 0x8000 ? scale : 0x7fff);
+}
 SonicPcPreferences sonic_pc_defaults();
 void sonic_pc_load(const std::string& path);
 bool sonic_pc_save(const std::string& path);

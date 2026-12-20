@@ -1,0 +1,152 @@
+--- a/runner/src/gpu2d.h
++++ b/runner/src/gpu2d.h
+@@ -75,6 +75,7 @@
+ // StartScanline order.
+ void nds_gpu2d_vblank();
+ const uint32_t* nds_gpu2d_framebuffer(int screen);
++void nds_gpu2d_altitude_labels(uint32_t* pixels, int pitch, int x, int y, int width, int height);
+ void nds_gpu2d_set_menu_foreground(uint8_t layers);
+ const uint32_t* nds_gpu2d_menu_foreground();
+ // Main engine physical LCD in the published frame; -1 if its output is blank.
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -1071,7 +1071,8 @@
+                      const NdsVramRendererView& vram,
+                      uint8_t* obj_window = nullptr, bool expand_affine = false,
+                      int boost_margin = -1, int object_origin = 0,
+-                     int map_right = 256, bool wide_water = false) {
++                     int map_right = 256, bool wide_water = false,
++                     bool altitude_labels = false) {
+     std::fill_n(out, out_width, Pixel{});
+     if (obj_window) std::fill_n(obj_window, out_width, 0u);
+     if (!(u.dispcnt&0x1000u)) return;
+@@ -1081,6 +1082,9 @@
+     const uint32_t pal_base=0x200u;
+     for (int n=127;n>=0;--n) {
+             const uint16_t a0=view16(oam,oam_base+n*8), a1=view16(oam,oam_base+n*8+2), a2=view16(oam,oam_base+n*8+4);
++            // Altitude Limit uploads the title and zone label together.
++            // The ornaments and scrolling banner occupy separate OBJ tiles.
++            if (altitude_labels && (a2 < 0x596du || a2 > 0x5998u)) continue;
+             const int priority=(a2>>10)&3;
+             const int shape=(a0>>14)&3,size=(a1>>14)&3, sp=shape|(size<<2);
+             int w=widths[sp],h=heights[sp];
+@@ -3711,6 +3715,32 @@
+         ? g_menu_foreground[g_front].data() : nullptr;
+ }
+ 
++void nds_gpu2d_altitude_labels(uint32_t* pixels, int pitch, int x, int y, int width, int height) {
++    constexpr int engine = 1;
++    const auto& unit = g_unit[engine];
++    const auto& vram = *nds_vram_renderer_view(engine);
++    const auto* palette = nds_vram_renderer_palette(engine);
++    const auto* oam = nds_vram_renderer_oam(engine);
++    const uint32_t mode = unit.master_bright >> 14;
++    const uint32_t intensity = std::min<uint32_t>(16, unit.master_bright & 31u);
++    std::array<Pixel, 256> line;
++    for (int row = 0; row < height; ++row) {
++        render_obj_line(unit, engine, y + row, line.data(), 256, oam, palette, vram,
++                        nullptr, false, -1, 0, 256, false, true);
++        for (int col = 0; col < width; ++col) {
++            const auto& pixel = line[x + col];
++            if (!pixel.valid) {
++                pixels[row * pitch + col] = 0;
++                continue;
++            }
++            uint32_t color = pixel.color;
++            if (mode == 1u) color = brighten(color, intensity, 0u);
++            if (mode == 2u) color = darken(color, intensity, 15u);
++            pixels[row * pitch + col] = to_rgb32(color);
++        }
++    }
++}
++
+ const uint32_t* nds_gpu2d_framebuffer(int screen){
+     drain_pool(NDS_GPU2D_FENCE_PRESENT);
+     return g_fb[g_front][screen & 1].data();
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -2958,14 +2958,19 @@
+         if (view.stage_ready_art) {
+             const auto& screen = focus == 0 ? top_rect : bottom_rect;
+             auto* art = presentation.textures[1 - focus];
+-            const auto& labels = sonic_stage_ready_labels(nds_gpu2d_framebuffer(1 - focus));
+             // Leave transparent neighbours around the crop for linear filtering.
+             constexpr int pitch = kSonicStageLabelsWidth + 2;
+             constexpr int rows = kSonicStageLabelsHeight + 2;
+             static thread_local std::array<uint32_t, pitch * rows> padded{};
+-            for (int y = 0; y < kSonicStageLabelsHeight; ++y) {
+-                std::copy_n(labels.data() + y * kSonicStageLabelsWidth, kSonicStageLabelsWidth,
+-                            padded.data() + (y + 1) * pitch + 1);
++            if (fit && screen.w > kScreenWidth && view.altitude_ready_art) {
++                nds_gpu2d_altitude_labels(padded.data() + pitch + 1, pitch,
++                    kSonicStageLabelsX, kSonicStageLabelsY, kSonicStageLabelsWidth, kSonicStageLabelsHeight);
++            } else {
++                const auto& labels = sonic_stage_ready_labels(nds_gpu2d_framebuffer(1 - focus));
++                for (int y = 0; y < kSonicStageLabelsHeight; ++y) {
++                    std::copy_n(labels.data() + y * kSonicStageLabelsWidth, kSonicStageLabelsWidth,
++                                padded.data() + (y + 1) * pitch + 1);
++                }
+             }
+             if (sonic_upload_focus_panel(presentation, padded.data(), pitch, rows, pitch)) {
+                 SDL_SetTextureBlendMode(presentation.focus_panel, SDL_BLENDMODE_BLEND);
+@@ -3009,6 +3014,33 @@
+                     sonic_render_lcd_crop(renderer, art, banner, &text);
+                 }
+             }
++        }
++        if (view.homing_reticle.x >= 0 && focus >= 0) {
++            const auto& screen = focus == 0 ? top_rect : bottom_rect;
++            const float x = screen.x + view.homing_reticle.x * screen.w;
++            const float y = screen.y + view.homing_reticle.y * screen.h;
++            // Use the Special Stage's red lock-on ring and cardinal marks.
++            SDL_SetRenderClipRect(renderer, &screen);
++            constexpr SDL_FPoint ring[] = {
++                {-3, -7}, {3, -7}, {7, -3}, {7, 3}, {3, 7},
++                {-3, 7}, {-7, 3}, {-7, -3}, {-3, -7}
++            };
++            for (const float scale : {1.15f, 1.0f}) {
++                if (scale > 1.0f)
++                    SDL_SetRenderDrawColor(renderer, 56, 12, 20, 255);
++                else
++                    SDL_SetRenderDrawColor(renderer, 255, 80, 40, 255);
++                SDL_FPoint outline[std::size(ring)];
++                for (size_t i = 0; i < std::size(ring); ++i)
++                    outline[i] = {x + ring[i].x * scale, y + ring[i].y * scale};
++                SDL_RenderLines(renderer, outline, std::size(outline));
++                const float edge = 7.0f * scale;
++                SDL_RenderLine(renderer, x - edge, y, x - 4, y);
++                SDL_RenderLine(renderer, x + edge, y, x + 4, y);
++                SDL_RenderLine(renderer, x, y - edge, x, y - 4);
++                SDL_RenderLine(renderer, x, y + edge, x, y + 4);
++            }
++            SDL_SetRenderClipRect(renderer, nullptr);
+         }
+         if (view.panel_lcd >= 0 && (view.rings_panel || view.boss_panel)) {
+             const auto& game = focus == 0 ? top_rect : bottom_rect;
+@@ -5321,6 +5353,16 @@
+                 blend_cache.lcd_mask = 0;
+             }
+         }
++        // The guest has already submitted the OAM and geometry that the
++        // next scanout reads. Sample the lock before the scheduler moves them.
++        const bool sample_reticle = sonic_rom && g_sonic_pc.screen_mode &&
++            g_sonic_pc.homing_reticle && !presentation.separate && !presentation.gl_top &&
++            !sonic_menu_paused && (sonic_arm9_word(0x022c4578u) & 0x71u) == 1u &&
++            !(bus_debug_read8(9, 0x022c4ef0u) & 1u);
++        const auto homing_reticle = sample_reticle
++            ? sonic_homing_reticle(continuous_camera.active() ? nds_gpu3d_output_width() : kScreenWidth,
++                                  title_wide_width)
++            : SDL_FPoint{-1, -1};
+         const uint64_t phase0 = SDL_GetPerformanceCounter();
+         SonicDisplayWaitPump display_pump(presentation);
+         // Cache-only presentation is safe during guest scanout fences.
+@@ -5418,6 +5460,9 @@
+         SonicFrameView view = sonic_frame_view(presentation.separate,
+             runtime_menu_open(), published_lcd, ready_ns, scene, scene_work);
+         if (continuous_camera.active()) view.pan_gameplay = false;
++        if (scene == SonicScene::Gameplay && view.focus == published_lcd && !runtime_menu_open() &&
++            !(bus_debug_read8(9, 0x022c4ef0u) & 1u))
++            view.homing_reticle = homing_reticle;
+         nds_gpu2d_set_menu_foreground(view.foreground_layers());
+         nds_gpu2d_set_sonic_world_map_hud(view.map_stats);
+         const bool show_panel = !presentation.separate && !presentation.gl_top && g_sonic_pc.screen_mode &&

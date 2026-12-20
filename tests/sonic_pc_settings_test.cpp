@@ -201,6 +201,44 @@ const RecompRuntimeUiItem* find_item(const std::vector<RecompRuntimeUiItem>& ite
     return nullptr;
 }
 
+void test_stage_effect_settings() {
+    TempFile file("sonic_pc_settings_test_reticle.toml");
+    RuntimeMenuState state{};
+    state.settings_path = file.path.string();
+
+    write_file(file.path, "version = 1\n");
+    sonic_pc_load(file.path.string());
+    CHECK(g_sonic_pc.homing_reticle == 0);
+    CHECK(g_sonic_pc.generations_boost == 0);
+    g_sonic_pc.menu_language = 0;
+    const auto items = sonic_build_menu_items();
+    const auto* item = find_item(items, "sonic.homing_reticle");
+    const auto* boost = find_item(items, "sonic.generations_boost");
+    CHECK(item != nullptr);
+    CHECK(boost != nullptr);
+    if (!item || !boost) return;
+    CHECK(std::strcmp(boost->section, "Gameplay") == 0);
+    CHECK(std::strcmp(boost->label, "Generations Boost") == 0);
+    CHECK(boost->choice_count == 2);
+    CHECK(runtime_menu_set_value(&state, boost, 1) == 1);
+    CHECK(runtime_menu_set_value(&state, boost, 2) == 0);
+    CHECK(std::strcmp(item->section, "Gameplay") == 0);
+    CHECK(std::strcmp(item->label, "Homing Reticle") == 0);
+    CHECK(item->choice_count == 2);
+    CHECK(runtime_menu_set_value(&state, item, 1) == 1);
+    CHECK(runtime_menu_set_value(&state, item, 2) == 0);
+    CHECK(!state.restart_required);
+    runtime_menu_save(&state);
+    g_sonic_pc = sonic_pc_defaults();
+    sonic_pc_load(file.path.string());
+    CHECK(g_sonic_pc.homing_reticle == 1);
+    CHECK(g_sonic_pc.generations_boost == 1);
+    CHECK(runtime_menu_set_value(&state, boost, 0) == 1);
+    CHECK(g_sonic_pc.generations_boost == 0);
+    CHECK(runtime_menu_set_value(&state, item, 0) == 1);
+    CHECK(g_sonic_pc.homing_reticle == 0);
+}
+
 void test_menu_registration_and_live_apply() {
     TempFile file("sonic_pc_settings_test_menu.toml");
     RuntimeMenuState state{};
@@ -281,9 +319,15 @@ void test_menu_registration_and_live_apply() {
 
 int main() {
     test_defaults_and_helpers();
+    CHECK(sonic_camera_axis_scale(256, 150) == 384);
+    CHECK(sonic_camera_axis_scale(256, 150, 384) == 576);
+    CHECK(sonic_camera_axis_scale(256, 150, 448) == 672);
+    CHECK(sonic_camera_axis_scale(256, 100, 384) == 384);
+    CHECK(sonic_camera_axis_scale(288, 150, 384) == 648);
     test_older_and_invalid_configs();
     test_save_roundtrip();
     test_menu_registration_and_live_apply();
+    test_stage_effect_settings();
     if (g_test_failures) {
         std::fprintf(stderr, "sonic_pc_settings_test: %d failure(s)\n", g_test_failures);
         return 1;

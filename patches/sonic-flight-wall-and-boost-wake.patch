@@ -1,0 +1,167 @@
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -3340,8 +3340,10 @@
+ extern "C" uint32_t nds_sonic_boost_ribbon_flags(uint32_t owner, uint32_t flags) {
+     // The native ribbon draw already exits when this flag is set. Apply
+     // it only to the draw's local copy, preserving the aura and boost state.
+-    if (g_sonic_draw_boost_replacement && owner == sonic_arm9_word(0x0236ac60u))
++    if (g_sonic_draw_boost_replacement && owner == sonic_arm9_word(0x0236ac60u)) {
++        SonicBoostTrail::note_native_ribbon();
+         flags |= 0x20000u;
++    }
+     return flags;
+ }
+ 
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -236,6 +236,7 @@
+     bool bound_vertical_backdrop = false;
+     bool altitude_limit = false;
+     bool altitude_cloud_bank = false;
++    uint16_t altitude_wall_attr = 0;
+     bool dead_line = false;
+ };
+ SonicStageTerrain g_sonic_stage_terrain[2];
+@@ -1078,7 +1079,8 @@
+                      uint8_t* obj_window = nullptr, bool expand_affine = false,
+                      int boost_margin = -1, int object_origin = 0,
+                      int map_right = 256, bool wide_water = false,
+-                     bool altitude_labels = false) {
++                     bool altitude_labels = false,
++                     uint16_t altitude_wall_attr = 0, int visible_width = 256) {
+     std::fill_n(out, out_width, Pixel{});
+     if (obj_window) std::fill_n(obj_window, out_width, 0u);
+     if (!(u.dispcnt&0x1000u)) return;
+@@ -1109,7 +1111,21 @@
+             const int raw_x = a1 & 511;
+             // Map artwork can use coordinates past the old right edge.
+             // A wrapped negative coordinate still represents the left edge.
+-            const int sx = raw_x < map_right ? raw_x : raw_x - 512;
++            int sx = raw_x < map_right ? raw_x : raw_x - 512;
++            if (altitude_wall_attr && a2 == altitude_wall_attr &&
++                (a0 & 0xff00u) == 0x0100u && (a1 & 0xc000u) == 0xc000u) {
++                const int pa = static_cast<int16_t>(view16(oam, ((a1 >> 9) & 31u) * 32 + 6));
++                if (pa > 0) {
++                    // This sprite is affine, so its guest X scales with the
++                    // entire padded raster. Align the sampled art, including
++                    // the affine inset, with the first visible raster column.
++                    const int inset = std::max(0, w / 2 - w * 128 / pa);
++                    const int crop = (out_width - visible_width) / 2;
++                    const int edge = crop * 256 / out_width;
++                    const int old_margin = (visible_width - 256) / 2;
++                    sx = edge - inset + std::min(0, sx + old_margin);
++                }
++            }
+             // The Boost HUD uses normal tiles and a double-size affine pulse.
+             // Its palette and tile layout distinguish it from world objects.
+             // Pause and results can submit other objects before the HUD.
+@@ -1521,7 +1537,9 @@
+             !(u.dispcnt & 0x0600u) ? 256 + (visible_width - 256 + 1) / 2 : 256;
+         render_obj_line(u, engine, y, obj, width, oam, palette, vram,
+                         obj_window, wide && !scene, boost_margin, object_origin, map_right,
+-                        engine == 0 && wide && terrain && terrain->fit_water_palace_backdrop);
++                        engine == 0 && wide && terrain && terrain->fit_water_palace_backdrop,
++                        false, engine == 0 && wide && terrain ? terrain->altitude_wall_attr : 0,
++                        visible_width);
+     }
+     if (profiling()) {
+         sc.obj_ns += static_cast<uint64_t>(
+@@ -2516,6 +2534,7 @@
+     out.bound_vertical_backdrop = regular_act && (stage_and_act[0] == 2 || stage_and_act[0] == 4);
+     out.altitude_limit = regular_act && stage_and_act[0] == 5;
+     out.altitude_cloud_bank = false;
++    out.altitude_wall_attr = 0;
+     out.dead_line = regular_act && stage_and_act[0] == 6;
+     uint32_t stream_flags = 0;
+     if (!copy(camera, stream_flags) || !copy(camera + 0x130u, maps) ||
+@@ -2537,14 +2556,40 @@
+     }
+     out.origin = origin;
+     const int first_x = origin.x, first_y = origin.y;
+-    if (out.altitude_limit && stage_and_act[1] == 0 &&
+-        first_x < 12672 / 8 && first_x + (origin.pixel_width + 7) / 8 > 11456 / 8) {
++    if (out.altitude_limit && stage_and_act[1] == 0) {
++        uint32_t player, action = 0;
++        if (copy(0x0236ac60u, player) && player >= ram_first && player <= ram_end - 0x6cu)
++            copy(player + 0x68u, action);
+         // The Act 1 bank fills the metatiles from world X 11456 to 12671.
+-        uint32_t player, action;
+-        out.altitude_cloud_bank = copy(0x0236ac60u, player) &&
+-            player >= ram_first && player <= ram_end - 0x6cu &&
+-            copy(player + 0x68u, action) &&
+-            (action == 0x0234ee38u || action == 0x0234ec78u);
++        out.altitude_cloud_bank = (action == 0x0234ee38u || action == 0x0234ec78u) &&
++            first_x < 12672 / 8 && first_x + (origin.pixel_width + 7) / 8 > 11456 / 8;
++
++        if (action == 0x0234ec78u && (unit.dispcnt & 0x10u)) {
++            // Read the live tile allocation and palette of the wall animator.
++            // Save states can keep its old OAM coordinates while paused.
++            constexpr uint32_t obj_vram = 0x06400000u;
++            std::array<std::array<uint32_t, 7>, 256> tasks{};
++            if (copy(0x022b49a8u, tasks)) {
++                for (const auto& task : tasks) {
++                    const uint32_t work = task[4];
++                    uint32_t callback, asset, flags, texture;
++                    uint16_t palette;
++                    if (task[2] != 0x0206c3d0u || task[3] != 0x023265d8u || (task[5] & 1u) ||
++                        work < ram_first || work > ram_end - 0xdau ||
++                        !copy(work + 0x68u, callback) || callback != 0x02322f68u ||
++                        !copy(work + 0x8cu, asset) || asset != 0x0236a6f0u ||
++                        !copy(work + 0xc0u, flags) || !copy(work + 0xc8u, texture) ||
++                        !copy(work + 0xd8u, palette) ||
++                        texture < obj_vram || texture >= obj_vram + 0x40000u)
++                        continue;
++                    const unsigned shift = 5u + ((unit.dispcnt >> 20) & 3u);
++                    out.altitude_wall_attr = static_cast<uint16_t>(
++                        ((texture - obj_vram) >> shift & 0x3ffu) |
++                        ((flags >> 7) & 0xc00u) | ((palette & 15u) << 12));
++                    break;
++                }
++            }
++        }
+     }
+     constexpr int metatile = SonicStageTerrain::tiles_per_metatile;
+     constexpr int metatile_pixels = metatile * SonicStageTerrain::tile_pixels;
+--- a/runner/tests/gpu2d_window_test.cpp
++++ b/runner/tests/gpu2d_window_test.cpp
+@@ -1374,6 +1374,32 @@
+     return line.color[0] == 0xfbffu;
+ }
+ 
++bool test_sonic_altitude_wall_starts_at_visible_edge() {
++    constexpr int raster_width = 384, visible_width = 342;
++    constexpr int crop = (raster_width - visible_width) / 2;
++    constexpr uint16_t wall = 0x7800;
++    std::array<uint8_t, 0x4000> characters{};
++    std::array<uint8_t, 0x400> palette{}, oam{};
++    NdsVramRendererView view{};
++    view.obj[0] = characters.data();
++    for (int i = 0; i < 128; ++i) write16(oam, i * 8, 0x0200);
++    write16(oam, 0, 0x0100);  // 64x64 affine wall.
++    write16(oam, 2, 0xc1d5);  // X=-43, as in a paused widescreen state.
++    write16(oam, 4, wall);
++    write16(oam, 6, 512);
++    write16(oam, 30, 256);
++    std::fill_n(characters.begin(), 64 * 32, 0x11);
++    write16(palette, 0x200 + 7 * 32 + 2, 0x4210);
++    Unit unit{};
++    unit.dispcnt = 0x1010;
++    std::array<Pixel, raster_width> line{};
++    render_obj_line(unit, 0, 32, line.data(), raster_width, oam.data(), palette.data(), view, nullptr, true);
++    if (line[crop].valid) return false;
++    render_obj_line(unit, 0, 32, line.data(), raster_width, oam.data(), palette.data(), view,
++                    nullptr, true, -1, 0, 256, false, false, wall, visible_width);
++    return line[crop].valid && line[crop + 30].valid && line[crop].color == rgb6(0x4210);
++}
++
+ bool test_sonic_wide_affine_obj_samples_fractional_columns() {
+     std::array<uint8_t, 0x4000> characters{};
+     std::array<uint8_t, 0x400> palette{}, oam{};
+@@ -1455,6 +1481,7 @@
+     if (!test_sonic_fixed_backdrops_fit_visible_canvas()) return 29;
+     if (!test_sonic_wide_known_map_preserves_live_tiles_and_bounds()) return 22;
+     if (!test_sonic_wide_affine_obj_samples_fractional_columns()) return 23;
++    if (!test_sonic_altitude_wall_starts_at_visible_edge()) return 36;
+     if (!test_sonic_world_map_draws_objects_on_both_edges()) return 35;
+     if (!test_sonic_altitude_limit_filler_is_transparent_in_wide()) return 34;
+     if (!test_sonic_wide_stage_frame_with_late_affine_registers()) return 25;

@@ -1,0 +1,213 @@
+--- a/runner/src/main.cpp
++++ b/runner/src/main.cpp
+@@ -26,6 +26,7 @@
+ #include "firmware_state.h"
+ #include "firmware_user_settings.h"
+ #include "sonic_pc_settings.h"
++#include "sonic_stage_artwork.h"
+ #include "freebios_images.h"
+ 
+ #include <array>
+@@ -1718,6 +1719,7 @@
+     const bool sonic_profile = !frontend_options.runtime_settings_path.empty() &&
+         rom_sha1 == "bc617530bb9b6e4179f2e54d7816c38676812dde";
+     if (sonic_profile) {
++        g_sonic_stage_artwork.load(rom.data(), rom.size());
+         sonic_pc_load(sonic_pc_settings_path(frontend_options.runtime_settings_path));
+         constexpr NdsGpu3dRendererPolicy preferences[] = {
+             NdsGpu3dRendererPolicy::Auto, NdsGpu3dRendererPolicy::Soft, NdsGpu3dRendererPolicy::Compute
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -1,5 +1,6 @@
+ #include "frontend.h"
+ #include "sonic_pc_settings.h"
++#include "sonic_stage_artwork.h"
+ #include "sonic_player_mania_runtime.h"
+ #include "sonic_scale2x.h"
+ #include "sonic_screen_layout.h"
+@@ -1238,6 +1239,7 @@
+     SDL_Renderer* renderers[2]{};
+     SDL_Texture* textures[2]{};
+     SDL_Texture* focus_panel{};
++    std::array<SDL_Texture*, 2> stage_artwork{};
+     SDL_Texture* map_guide{};
+     std::vector<uint32_t> hd_2d_pixels;
+     SDL_Texture* menu_foreground{};
+@@ -1337,6 +1339,10 @@
+ #endif
+ 
+ void destroy_presentation(FrontendPresentation& presentation) {
++    for (auto*& texture : presentation.stage_artwork) {
++        if (texture) SDL_DestroyTexture(texture);
++        texture = nullptr;
++    }
+     if (presentation.focus_panel) SDL_DestroyTexture(presentation.focus_panel);
+     presentation.focus_panel = nullptr;
+     if (presentation.map_guide) SDL_DestroyTexture(presentation.map_guide);
+@@ -1896,6 +1902,45 @@
+ }
+ 
+ #include "sonic_pc_video.inc"
++
++void sonic_draw_stage_artwork(SDL_Renderer* renderer, SDL_Texture*& artwork,
++                              const SonicFrameView& view, const SDL_Rect& screen) {
++    if (!g_sonic_stage_artwork.ready || (view.homing_reticle.x < 0 && !view.boost_sparks)) return;
++    if (!artwork) {
++        artwork = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
++            SDL_TEXTUREACCESS_STATIC, SonicStageArtwork::width, SonicStageArtwork::height);
++        if (!artwork) return;
++        if (!SDL_UpdateTexture(artwork, nullptr, g_sonic_stage_artwork.pixels.data(),
++                               SonicStageArtwork::width * sizeof(uint32_t))) {
++            SDL_DestroyTexture(artwork);
++            artwork = nullptr;
++            return;
++        }
++        SDL_SetTextureBlendMode(artwork, SDL_BLENDMODE_BLEND);
++        SDL_SetTextureScaleMode(artwork, SDL_SCALEMODE_NEAREST);
++    }
++    const auto draw = [&](SDL_FPoint p, float size, const SDL_FRect& source) {
++        const float side = size * screen.h / 192.0f;
++        const SDL_FRect dest{screen.x + p.x * screen.w - side / 2,
++                             screen.y + p.y * screen.h - side / 2, side, side};
++        SDL_RenderTexture(renderer, artwork, &source, &dest);
++    };
++    SDL_SetRenderClipRect(renderer, &screen);
++    if (view.boost_sparks) {
++        constexpr float size = SonicStageArtwork::spark_size;
++        for (const auto& spark : *view.boost_sparks) {
++            if (!spark.opacity || spark.position.x < 0 || spark.position.x >= 1 ||
++                spark.position.y < 0 || spark.position.y >= 1) continue;
++            SDL_SetTextureAlphaMod(artwork, spark.opacity);
++            draw(spark.position, spark.size, {SonicStageArtwork::spark_column, spark.frame * size, size, size});
++        }
++        SDL_SetTextureAlphaMod(artwork, 255);
++    }
++    if (view.homing_reticle.x >= 0)
++        draw(view.homing_reticle, 24, {0, 0, SonicStageArtwork::reticle_size, SonicStageArtwork::reticle_size});
++    SDL_SetRenderClipRect(renderer, nullptr);
++}
++
+ #include "sonic_focus_panel.h"
+ 
+ void render_screen(FrontendPresentation& presentation, int screen,
+@@ -3015,33 +3060,9 @@
+                 }
+             }
+         }
+-        if (view.homing_reticle.x >= 0 && focus >= 0) {
+-            const auto& screen = focus == 0 ? top_rect : bottom_rect;
+-            const float x = screen.x + view.homing_reticle.x * screen.w;
+-            const float y = screen.y + view.homing_reticle.y * screen.h;
+-            // Use the Special Stage's red lock-on ring and cardinal marks.
+-            SDL_SetRenderClipRect(renderer, &screen);
+-            constexpr SDL_FPoint ring[] = {
+-                {-3, -7}, {3, -7}, {7, -3}, {7, 3}, {3, 7},
+-                {-3, 7}, {-7, 3}, {-7, -3}, {-3, -7}
+-            };
+-            for (const float scale : {1.15f, 1.0f}) {
+-                if (scale > 1.0f)
+-                    SDL_SetRenderDrawColor(renderer, 56, 12, 20, 255);
+-                else
+-                    SDL_SetRenderDrawColor(renderer, 255, 80, 40, 255);
+-                SDL_FPoint outline[std::size(ring)];
+-                for (size_t i = 0; i < std::size(ring); ++i)
+-                    outline[i] = {x + ring[i].x * scale, y + ring[i].y * scale};
+-                SDL_RenderLines(renderer, outline, std::size(outline));
+-                const float edge = 7.0f * scale;
+-                SDL_RenderLine(renderer, x - edge, y, x - 4, y);
+-                SDL_RenderLine(renderer, x + edge, y, x + 4, y);
+-                SDL_RenderLine(renderer, x, y - edge, x, y - 4);
+-                SDL_RenderLine(renderer, x, y + edge, x, y + 4);
+-            }
+-            SDL_SetRenderClipRect(renderer, nullptr);
+-        }
++        if (view.effects_lcd >= 0 && (focus < 0 || focus == view.effects_lcd))
++            sonic_draw_stage_artwork(renderer, presentation.stage_artwork[0], view,
++                                     view.effects_lcd == 0 ? top_rect : bottom_rect);
+         if (view.panel_lcd >= 0 && (view.rings_panel || view.boss_panel)) {
+             const auto& game = focus == 0 ? top_rect : bottom_rect;
+             const auto* pixels = nds_gpu2d_framebuffer(view.panel_lcd);
+@@ -3259,6 +3280,8 @@
+ #endif
+         if (lcd >= 0) {
+             render_screen(presentation, monitor, screen_rect);
++            if (lcd == view.effects_lcd)
++                sonic_draw_stage_artwork(renderer, presentation.stage_artwork[monitor], view, screen_rect);
+             if (lcd == 1 && view.native_options && !menu_open && runtime_ui)
+                 sonic_draw_pc_settings_entry(renderer, presentation.window_ids[monitor], screen_rect);
+             if (lcd == 1 && virtual_stylus_visible)
+@@ -4095,6 +4118,7 @@
+         std::fprintf(stderr, "[sdl] relative mouse captured\n");
+     };
+     uint64_t shown_frames = 0;
++    SonicBoostTrail boost_trail;
+     uint64_t real_presents = 0;
+     uint64_t synthetic_presents = 0;
+     FrameBlendCache blend_cache{};
+@@ -4590,6 +4614,7 @@
+                             state_command);
+                     if (result.success && state_command.action == NdsSavestateSlotAction::Load)
+                         continuous_camera.clear_special_stage_return();
++                    boost_trail.clear();
+                     savestate_notice = result.message;
+                     savestate_notice_until = SDL_GetPerformanceCounter() +
+                         frequency * 4u;
+@@ -5353,16 +5378,26 @@
+                 blend_cache.lcd_mask = 0;
+             }
+         }
+-        // The guest has already submitted the OAM and geometry that the
+-        // next scanout reads. Sample the lock before the scheduler moves them.
+-        const bool sample_reticle = sonic_rom && g_sonic_pc.screen_mode &&
+-            g_sonic_pc.homing_reticle && !presentation.separate && !presentation.gl_top &&
+-            !sonic_menu_paused && (sonic_arm9_word(0x022c4578u) & 0x71u) == 1u &&
++        // Sample the same guest tick that supplied the upcoming scanout.
++        const bool stage_effects = sonic_rom &&
++            (g_sonic_pc.homing_reticle || g_sonic_pc.generations_boost) &&
++            !presentation.gl_top && !sonic_menu_paused &&
++            (sonic_arm9_word(0x022c4578u) & 0x71u) == 1u &&
+             !(bus_debug_read8(9, 0x022c4ef0u) & 1u);
+-        const auto homing_reticle = sample_reticle
+-            ? sonic_homing_reticle(continuous_camera.active() ? nds_gpu3d_output_width() : kScreenWidth,
+-                                  title_wide_width)
+-            : SDL_FPoint{-1, -1};
++        SDL_FPoint homing_reticle = kSonicHiddenEffect;
++        SonicBoostTrail::Frame boost_sparks{};
++        if (stage_effects) {
++            const SonicEffectCamera effect_camera{
++                continuous_camera.active() ? nds_gpu3d_output_width() : kScreenWidth, title_wide_width
++            };
++            const uint32_t player = sonic_arm9_word(0x0236ac60u);
++            if (g_sonic_pc.homing_reticle)
++                homing_reticle = sonic_homing_reticle(effect_camera, player);
++            if (g_sonic_pc.generations_boost)
++                boost_sparks = boost_trail.sample(effect_camera, player,
++                    scheduler_system_timestamp() / kSystemCyclesPerFrame);
++        }
++        if (!stage_effects || !g_sonic_pc.generations_boost) boost_trail.clear();
+         const uint64_t phase0 = SDL_GetPerformanceCounter();
+         SonicDisplayWaitPump display_pump(presentation);
+         // Cache-only presentation is safe during guest scanout fences.
+@@ -5457,12 +5492,19 @@
+         const int published_lcd = nds_gpu2d_presented_main_screen();
+         SonicScene scene;
+         uint32_t scene_work;
++        bool stage_paused;
+         SonicFrameView view = sonic_frame_view(presentation.separate,
+-            runtime_menu_open(), published_lcd, ready_ns, scene, scene_work);
++            runtime_menu_open(), published_lcd, ready_ns, scene, scene_work, stage_paused);
++        if (stage_paused) boost_trail.clear();
+         if (continuous_camera.active()) view.pan_gameplay = false;
+-        if (scene == SonicScene::Gameplay && view.focus == published_lcd && !runtime_menu_open() &&
+-            !(bus_debug_read8(9, 0x022c4ef0u) & 1u))
++        if (scene == SonicScene::Gameplay && !stage_paused && !runtime_menu_open() &&
++            !(bus_debug_read8(9, 0x022c4ef0u) & 1u)) {
++            view.effects_lcd = published_lcd;
+             view.homing_reticle = homing_reticle;
++            if (std::any_of(boost_sparks.begin(), boost_sparks.end(),
++                            [](const auto& spark) { return spark.opacity != 0; }))
++                view.boost_sparks = &boost_sparks;
++        }
+         nds_gpu2d_set_menu_foreground(view.foreground_layers());
+         nds_gpu2d_set_sonic_world_map_hud(view.map_stats);
+         const bool show_panel = !presentation.separate && !presentation.gl_top && g_sonic_pc.screen_mode &&
