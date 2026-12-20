@@ -33,7 +33,7 @@ struct SonicPcPreferences {
     int centralize_camera = 1;
     int camera_fov = 0;
     int homing_reticle = 0;
-    int generations_boost = 0;
+    int generations_style = 0;
     int battle_role = 0;   // 0 offline, 1 host, 2 join
     std::string battle_local_ip;
     std::string battle_peer_ip;
@@ -82,6 +82,7 @@ inline int sonic_texture_raster_preset() {
 inline constexpr int sonic_camera_fov_percent(int choice) {
     return 100 + 10 * choice;
 }
+enum SonicGenerationsStyle { SonicGenerationsOff, SonicGenerationsBoostOnly, SonicGenerationsAll };
 inline constexpr int kSonicCameraFovMaxChoice = 5;
 inline constexpr uint16_t sonic_camera_axis_scale(uint16_t native, int percent,
                                                   uint16_t raster = 256) {

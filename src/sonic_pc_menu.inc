@@ -73,6 +73,7 @@ const char* kSonicAudioOutputs[2]{};
 const char* kSonicBorders[3]{};
 const char* const kSonicLanguages[] = {"English", "Espanol"};
 const char* kSonicOffOnChoices[2]{};
+const char* kSonicGenerationsStyleChoices[3]{};
 const char* const kSonicCameraFovChoices[] = {
     "100%", "110%", "120%", "130%", "140%", "150%"
 };
@@ -178,6 +179,9 @@ std::vector<RecompRuntimeUiItem> sonic_build_menu_items() {
     kSonicBorders[2] = sonic_text("Graphite","Grafito");
     kSonicOffOnChoices[0] = sonic_text("Off","No");
     kSonicOffOnChoices[1] = sonic_text("On","Si");
+    kSonicGenerationsStyleChoices[SonicGenerationsOff] = sonic_text("OFF", "No");
+    kSonicGenerationsStyleChoices[SonicGenerationsBoostOnly] = sonic_text("Only boost", "Solo turbo");
+    kSonicGenerationsStyleChoices[SonicGenerationsAll] = sonic_text("All", "Todo");
     kSonicBattleRoles[0] = sonic_text("Offline","Sin red");
     kSonicBattleRoles[1] = sonic_text("Host","Crear sala");
     kSonicBattleRoles[2] = sonic_text("Join","Unirse");
@@ -271,9 +275,9 @@ std::vector<RecompRuntimeUiItem> sonic_build_menu_items() {
     choice("sonic.homing_reticle", Gameplay, sonic_text("Homing Reticle", "Mira de ataque"),
            sonic_text("Marks Sonic's homing target in normal acts.",
                       "Marca el objetivo de Sonic en actos normales."), kSonicOffOnChoices);
-    choice("sonic.generations_boost", Gameplay, sonic_text("Generations Boost", "Turbo Generations"),
-           sonic_text("Aura-colored sparks. Replaces Sonic's boost trail.", "Chispas del aura. Reemplaza la estela de Sonic."),
-           kSonicOffOnChoices);
+    choice("sonic.generations_style", Gameplay, sonic_text("Generations Style", "Estilo Generations"),
+           sonic_text("Boost sparks and Sonic's homing-hit tricks.", "Chispas de turbo y trucos de Sonic tras un ataque teledirigido."),
+           kSonicGenerationsStyleChoices);
     choice("sonic.performance_governor", Gameplay,
            sonic_text("Performance Governor","Ajuste automatico de rendimiento"),
            sonic_text("Applies next launch.","Se aplica al reabrir."), kSonicOffOnChoices);
@@ -333,7 +337,7 @@ int* sonic_menu_preference(const char* key) {
     if (std::strcmp(key,"sonic.physics")==0) return &g_sonic_pc.physics;
     if (std::strcmp(key,"sonic.continuous_camera")==0) return &g_sonic_pc.continuous_camera;
     if (std::strcmp(key,"sonic.centralize_camera")==0) return &g_sonic_pc.centralize_camera;
-    if (std::strcmp(key,"sonic.generations_boost")==0) return &g_sonic_pc.generations_boost;
+    if (std::strcmp(key,"sonic.generations_style")==0) return &g_sonic_pc.generations_style;
     if (std::strcmp(key,"sonic.homing_reticle")==0) return &g_sonic_pc.homing_reticle;
     if (std::strcmp(key,"sonic.camera_fov")==0) return &g_sonic_pc.camera_fov;
     if (std::strcmp(key,"sonic.battle_role")==0) return &g_sonic_pc.battle_role;
@@ -394,7 +398,7 @@ int runtime_menu_set_value(void* context,const RecompRuntimeUiItem* item,int val
         preference == &g_sonic_pc.centralize_camera ||
         preference == &g_sonic_pc.camera_fov ||
         preference == &g_sonic_pc.homing_reticle ||
-        preference == &g_sonic_pc.generations_boost ||
+        preference == &g_sonic_pc.generations_style ||
         preference == &g_sonic_pc.dual_monitors_inverted) return 1;
     if (preference == &g_sonic_pc.hd_textures || preference == &g_sonic_pc.dual_monitors ||
         preference == &g_sonic_pc.game_language || preference == &g_sonic_pc.renderer_backend ||

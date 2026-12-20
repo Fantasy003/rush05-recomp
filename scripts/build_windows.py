@@ -108,6 +108,7 @@ def apply_patches(nds, ui):
         (nds, "sonic-widescreen-shared-raster.patch"),
         (nds, "sonic-flight-wall-and-boost-wake.patch"),
         (nds, "sonic-stage-fov.patch"),
+        (nds, "sonic-generations-style.patch"),
         (ui, "recomp-ui.patch"),
     )
     for checkout, name in patches:
@@ -294,6 +295,7 @@ def patch_recompiled_camera_origin_hooks(title_banks):
         "02339EA4": ("bl 0x0233b684", "nds_sonic_latch_render_origin", (), None),
         "02343DEC": ("bl 0x02345aa8", "nds_sonic_begin_native_camera", (), None),
         "02343DF8": ("ldr r1,[r4,#0x58]", "nds_sonic_restore_render_origin", (), None),
+        "0234C5B8": ("bl 0x02031a68", "nds_sonic_homing_hit_animation", (5, 3, 13), 3),
         "0234A6C8": ("blx r1", "nds_sonic_mania_drop_landing", (5, 1), 1),
         "0206A57C": ("ldr r1,[r15,#0x468]", "nds_sonic_drop_visual_angle", (10, 9, 0), 0),
         "0206A5CC": ("add r0,r13,#0x90", "nds_sonic_drop_visual_scale_x", (10, 9, 1), 1),

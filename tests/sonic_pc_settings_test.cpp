@@ -209,19 +209,20 @@ void test_stage_effect_settings() {
     write_file(file.path, "version = 1\n");
     sonic_pc_load(file.path.string());
     CHECK(g_sonic_pc.homing_reticle == 0);
-    CHECK(g_sonic_pc.generations_boost == 0);
+    CHECK(g_sonic_pc.generations_style == 0);
     g_sonic_pc.menu_language = 0;
     const auto items = sonic_build_menu_items();
     const auto* item = find_item(items, "sonic.homing_reticle");
-    const auto* boost = find_item(items, "sonic.generations_boost");
+    const auto* boost = find_item(items, "sonic.generations_style");
     CHECK(item != nullptr);
     CHECK(boost != nullptr);
     if (!item || !boost) return;
     CHECK(std::strcmp(boost->section, "Gameplay") == 0);
-    CHECK(std::strcmp(boost->label, "Generations Boost") == 0);
-    CHECK(boost->choice_count == 2);
-    CHECK(runtime_menu_set_value(&state, boost, 1) == 1);
-    CHECK(runtime_menu_set_value(&state, boost, 2) == 0);
+    CHECK(std::strcmp(boost->label, "Generations Style") == 0);
+    CHECK(boost->choice_count == 3);
+    CHECK(runtime_menu_set_value(&state, boost, SonicGenerationsBoostOnly) == 1);
+    CHECK(runtime_menu_set_value(&state, boost, SonicGenerationsAll) == 1);
+    CHECK(runtime_menu_set_value(&state, boost, 3) == 0);
     CHECK(std::strcmp(item->section, "Gameplay") == 0);
     CHECK(std::strcmp(item->label, "Homing Reticle") == 0);
     CHECK(item->choice_count == 2);
@@ -232,11 +233,18 @@ void test_stage_effect_settings() {
     g_sonic_pc = sonic_pc_defaults();
     sonic_pc_load(file.path.string());
     CHECK(g_sonic_pc.homing_reticle == 1);
-    CHECK(g_sonic_pc.generations_boost == 1);
+    CHECK(g_sonic_pc.generations_style == SonicGenerationsAll);
     CHECK(runtime_menu_set_value(&state, boost, 0) == 1);
-    CHECK(g_sonic_pc.generations_boost == 0);
+    CHECK(g_sonic_pc.generations_style == 0);
     CHECK(runtime_menu_set_value(&state, item, 0) == 1);
     CHECK(g_sonic_pc.homing_reticle == 0);
+
+    write_file(file.path, "version = 1\ngenerations_boost = 1\n");
+    sonic_pc_load(file.path.string());
+    CHECK(g_sonic_pc.generations_style == SonicGenerationsBoostOnly);
+    write_file(file.path, "version = 1\ngenerations_boost = 1\ngenerations_style = 0\n");
+    sonic_pc_load(file.path.string());
+    CHECK(g_sonic_pc.generations_style == SonicGenerationsOff);
 }
 
 void test_menu_registration_and_live_apply() {

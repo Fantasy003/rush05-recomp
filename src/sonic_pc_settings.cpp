@@ -124,7 +124,11 @@ void sonic_pc_load(const std::string& path) {
         bounded("centralize_camera",1,g_sonic_pc.centralize_camera);
         bounded("camera_fov",kSonicCameraFovMaxChoice,g_sonic_pc.camera_fov);
         bounded("homing_reticle",1,g_sonic_pc.homing_reticle);
-        bounded("generations_boost",1,g_sonic_pc.generations_boost);
+        // Preserve boost-only behavior for profiles from earlier releases.
+        if (t["generations_style"])
+            bounded("generations_style", SonicGenerationsAll, g_sonic_pc.generations_style);
+        else
+            bounded("generations_boost", SonicGenerationsBoostOnly, g_sonic_pc.generations_style);
         bounded("battle_role",2,g_sonic_pc.battle_role);
         auto address = [&](const char* key) {
             auto value = t[key].value_or(std::string{});
@@ -176,7 +180,7 @@ bool sonic_pc_save(const std::string& path) {
           << "\ncentralize_camera = " << g_sonic_pc.centralize_camera
           << "\ncamera_fov = " << g_sonic_pc.camera_fov
           << "\nhoming_reticle = " << g_sonic_pc.homing_reticle
-          << "\ngenerations_boost = " << g_sonic_pc.generations_boost
+          << "\ngenerations_style = " << g_sonic_pc.generations_style
                 << "\nbattle_role = " << g_sonic_pc.battle_role
                 << "\nbattle_local_ip = \"" << g_sonic_pc.battle_local_ip << '"'
                 << "\nbattle_peer_ip = \"" << g_sonic_pc.battle_peer_ip << "\"\n";

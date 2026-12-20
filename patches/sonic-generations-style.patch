@@ -1,0 +1,162 @@
+--- a/runner/src/frontend.cpp
++++ b/runner/src/frontend.cpp
+@@ -3336,6 +3336,31 @@
+ }
+ 
+ static bool g_sonic_draw_boost_replacement = false;
++
++extern "C" uint32_t nds_sonic_homing_hit_animation(uint32_t player, uint32_t animation,
++                                                       uint32_t stack) {
++    if (g_sonic_pc.generations_style != SonicGenerationsAll || animation != 37u ||
++        !sonic_stage_work_address(player, 0x428) || (stack & 3u) ||
++        stack < 0x02000000u || stack > 0x02ffffd0u ||
++        sonic_arm9_word(0x0236ac60u) != player)
++        return animation;
++    // The native enemy callback rebounds through Player__ChangeAction(2).
++    // Replace only its model's joint animation, keeping the native action,
++    // velocity, hitbox, and reward for the bounce.
++    if (sonic_arm9_word(stack + 20u) != 0x0234aaacu ||
++        sonic_arm9_word(player + 0x68u) != 0x02348b28u ||
++        bus_debug_read8(9, player + 0x324u) != 0u ||
++        (sonic_arm9_word(player + 0x328u) & 0xffffu) != 2u)
++        return animation;
++
++    const uint32_t rebound_caller = sonic_arm9_word(stack + 36u);
++    const bool from_enemy_hit = rebound_caller == 0x022fb71cu ||
++        (rebound_caller == 0x0234a9ccu && sonic_arm9_word(stack + 44u) == 0x022fb6f0u);
++    if (!from_enemy_hit) return animation;
++    // The two native aerial trick poses seen in the reference saves.
++    const uint32_t trick = (sonic_arm9_word(player + 0x5cu) & 1u) ? 0x3bu : 0x3au;
++    return bus_debug_read8(9, 0x02368bdcu + trick);
++}
+ 
+ extern "C" uint32_t nds_sonic_boost_ribbon_flags(uint32_t owner, uint32_t flags) {
+     // The native ribbon draw already exits when this flag is set. Apply
+@@ -5428,7 +5453,7 @@
+         }
+         // Sample the same guest tick that supplied the upcoming scanout.
+         const bool stage_effects = sonic_rom &&
+-            (g_sonic_pc.homing_reticle || g_sonic_pc.generations_boost) &&
++            (g_sonic_pc.homing_reticle || g_sonic_pc.generations_style) &&
+             !presentation.gl_top && !sonic_menu_paused &&
+             (sonic_arm9_word(0x022c4578u) & 0x71u) == 1u &&
+             !(bus_debug_read8(9, 0x022c4ef0u) & 1u);
+@@ -5442,14 +5467,14 @@
+             const uint32_t player = sonic_arm9_word(0x0236ac60u);
+             if (g_sonic_pc.homing_reticle)
+                 homing_reticle = sonic_homing_reticle(effect_camera, player);
+-            if (g_sonic_pc.generations_boost) {
++            if (g_sonic_pc.generations_style) {
+                 boost_sparks = boost_trail.sample(effect_camera, player,
+                     scheduler_system_timestamp() / kSystemCyclesPerFrame);
+                 blaze_boost = sonic_stage_work_address(player, 0x325) &&
+                     bus_debug_read8(9, player + 0x324u) == 1u;
+             }
+         }
+-        g_sonic_draw_boost_replacement = stage_effects && g_sonic_pc.generations_boost &&
++        g_sonic_draw_boost_replacement = stage_effects && g_sonic_pc.generations_style &&
+             g_sonic_stage_artwork.ready;
+         if (!g_sonic_draw_boost_replacement) boost_trail.clear();
+         const uint64_t phase0 = SDL_GetPerformanceCounter();
+@@ -6422,6 +6447,9 @@
+ 
+ #if !defined(NDS_HAVE_SDL3) && !defined(NDS_HAVE_SDL2)
+ extern "C" uint32_t nds_sonic_altitude_enemy_activation_x(uint32_t original, uint32_t) { return original; }
++extern "C" uint32_t nds_sonic_homing_hit_animation(uint32_t, uint32_t animation, uint32_t) {
++    return animation;
++}
+ extern "C" uint32_t nds_sonic_boost_ribbon_flags(uint32_t, uint32_t flags) { return flags; }
+ extern "C" int nds_sonic_restore_glider_args(uint32_t*) { return 0; }
+ extern "C" void nds_sonic_attach_glider(uint32_t) {}
+--- a/runner/src/frontend.h
++++ b/runner/src/frontend.h
+@@ -527,6 +527,8 @@
+ 
+ // Host-side PC preference and presentation diagnostics (read-only).
+ extern "C" uint32_t nds_sonic_altitude_enemy_activation_x(uint32_t original, uint32_t object);
++extern "C" uint32_t nds_sonic_homing_hit_animation(uint32_t player, uint32_t animation,
++                                                       uint32_t stack);
+ extern "C" uint32_t nds_sonic_boost_ribbon_flags(uint32_t owner, uint32_t flags);
+ extern "C" int nds_sonic_restore_glider_args(uint32_t* regs);
+ extern "C" void nds_sonic_attach_glider(uint32_t model);
+--- a/runner/src/tier3.cpp
++++ b/runner/src/tier3.cpp
+@@ -489,6 +489,7 @@
+                                        0x023448bcu})
+                 pages[(addr >> 12) & 1023u] = true;
+             pages[(0x0234a6c8u >> 12) & 1023u] = true;
++            pages[(0x0234c5b8u >> 12) & 1023u] = true;
+             pages[(0x0234ecbcu >> 12) & 1023u] = true;
+             pages[(0x0230c314u >> 12) & 1023u] = true;
+             pages[(0x02326770u >> 12) & 1023u] = true;
+@@ -507,6 +508,10 @@
+                 case 0x0230c314u:
+                     if (opcode == 0xe2421a02u)
+                         ic.R[3] = nds_sonic_altitude_enemy_activation_x(ic.R[3], ic.R[0]);
++                    break;
++                case 0x0234c5b8u:
++                    if (opcode == 0xebf3952au)
++                        ic.R[3] = nds_sonic_homing_hit_animation(ic.R[5], ic.R[3], ic.R[13]);
+                     break;
+                 case 0x02326770u:
+                     if (opcode == 0xe2100802u)
+--- a/runner/src/gpu2d.cpp
++++ b/runner/src/gpu2d.cpp
+@@ -1088,6 +1088,10 @@
+     static constexpr int heights[16]={8,8,16,8,16,8,32,8,32,16,32,8,64,32,64,8};
+     const uint32_t oam_base=0;
+     const uint32_t pal_base=0x200u;
++    // Visible dropped rings share a 4bpp tile. Cache its row words for
++    // this scanline, where the OBJ VRAM view is stable.
++    struct ObjTileRow { uint32_t tag = 0, bits = 0; };
++    std::array<ObjTileRow, 32> affine_rows{};
+     for (int n=127;n>=0;--n) {
+             const uint16_t a0=view16(oam,oam_base+n*8), a1=view16(oam,oam_base+n*8+2), a2=view16(oam,oam_base+n*8+4);
+             // Altitude Limit uploads the title and zone label together.
+@@ -1261,6 +1265,46 @@
+             const int64_t step_y = scaled ? sonic_affine_step(pc, out_width) : 0;
+             int64_t texture_x = int64_t{row_x - sx * pa} * kSonicAffineFraction + output_sx * step_x;
+             int64_t texture_y = int64_t{row_y - sx * pc} * kSonicAffineFraction + output_sx * step_y;
++            if (affine && pc == 0 && !color256 && mode < 2) {
++                const int py = (row_y >> 8);
++                if (py < 0 || py >= h) continue;
++                uint32_t tile_index = tile;
++                if (u.dispcnt & 0x10u) {
++                    tile_index <<= (u.dispcnt >> 20) & 3u;
++                    tile_index += (py >> 3) * (w >> 3);
++                } else {
++                    tile_index += (py >> 3) * 0x20u;
++                }
++                const uint32_t first_row = (tile_index << 5) + ((py & 7) << 2);
++                const uint32_t palette_base = pal_base + ((a2 >> 12) << 5);
++                const int start = std::max(0, -output_sx);
++                const int end = std::min(output_bw, out_width - output_sx);
++                texture_x += start * step_x;
++                int previous_tile = -1;
++                uint32_t row_bits = 0;
++                Pixel pixel{0, 0x10u, alpha, static_cast<uint8_t>(priority), 0, true};
++                for (int dx = start; dx < end; ++dx, texture_x += step_x) {
++                    const int px = scaled
++                        ? static_cast<int>((texture_x + kSonicAffineFraction / 2) >> 24)
++                        : (dx * pa + row_x) >> 8;
++                    if (px < 0 || px >= w) continue;
++                    const int source_tile = px >> 3;
++                    if (source_tile != previous_tile) {
++                        const uint32_t address = first_row + (source_tile << 5);
++                        const uint32_t tag = (address >> 2) + 1;
++                        auto& cached = affine_rows[((address >> 2) ^ (address >> 7)) & 31];
++                        if (cached.tag != tag)
++                            cached = {tag, obj_view32(vram, engine, address)};
++                        row_bits = cached.bits;
++                        previous_tile = source_tile;
++                    }
++                    const unsigned index = (row_bits >> ((px & 7) * 4)) & 15u;
++                    if (!index) continue;
++                    pixel.color = rgb6(view16(palette, palette_base + (index << 1)));
++                    put_obj(out, out_width, output_sx + dx, pixel);
++                }
++                continue;
++            }
+             for(int dx=0;dx<output_bw;++dx, texture_x+=step_x, texture_y+=step_y){
+                 int px,py;
+                 if(affine){
