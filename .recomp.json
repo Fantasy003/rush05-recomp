@@ -1,0 +1,26 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Sonic Rush",
+  "wikidata": "Q1863895",
+  "system": "NDS",
+  "type": "recomp",
+  "targets": ["Windows"],
+  "status": "playable",
+  "toolchain": "ndsrecomp",
+  "approach": "Hybrid static recompilation of ARM9 and ARM7 code to C with ndsrecomp, an interpreter fallback, and an SDL3 frontend.",
+  "original": {
+    "region": "USA",
+    "revision": "0",
+    "serial": "ASCE",
+    "sha1": "bc617530bb9b6e4179f2e54d7816c38676812dde"
+  },
+  "launchers": [],
+  "maintainers": [
+    {"name": "Fantasy003", "link": "https://github.com/Fantasy003"}
+  ],
+  "help": [],
+  "links": [
+    {"label": "PlayPorted", "url": "https://playported.com/ports/2650-sonic-rush/"}
+  ],
+  "notes": "Windows x64 is the primary target. An experimental Linux x64 build was tested under Ubuntu WSL. Requires an unmodified dump of the USA cartridge. Full campaign and multiplayer compatibility are still being tested."
+}
