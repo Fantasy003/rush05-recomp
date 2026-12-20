@@ -4,7 +4,7 @@
   "wikidata": "Q1863895",
   "system": "NDS",
   "type": "recomp",
-  "targets": ["Windows"],
+  "targets": ["Windows", "Linux"],
   "status": "playable",
   "toolchain": "ndsrecomp",
   "approach": "Hybrid static recompilation of ARM9 and ARM7 code to C with ndsrecomp, an interpreter fallback, and an SDL3 frontend.",
